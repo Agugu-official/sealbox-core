@@ -254,20 +254,11 @@ pub fn plan_smart_extract(
 /// - `foo.z01`, `foo.r00` -> `foo`
 /// - `foo.zip` -> `foo`
 pub fn derive_archive_stem(archive_path: &Path, fallback_folder_name: &str) -> String {
-    let raw_stem = archive_path
+    archive_path
         .file_name()
-        .map(|name| name.to_string_lossy())
-        .map(|name| strip_archive_extensions(&name).to_string());
-
-    if let Some(stem) = raw_stem.as_deref().and_then(sanitize_folder_name) {
-        return stem;
-    }
-
-    if let Some(fallback) = sanitize_folder_name(fallback_folder_name) {
-        return fallback;
-    }
-
-    DEFAULT_FALLBACK_FOLDER.to_string()
+        .and_then(|name| sanitize_folder_name(strip_archive_extensions(&name.to_string_lossy())))
+        .or_else(|| sanitize_folder_name(fallback_folder_name))
+        .unwrap_or_else(|| DEFAULT_FALLBACK_FOLDER.to_owned())
 }
 
 /// Strips compound, multi-volume, and single archive extensions from `filename` and returns a
@@ -277,43 +268,22 @@ pub fn strip_archive_stem(filename: &str) -> String {
 }
 
 fn strip_archive_extensions(file_name: &str) -> &str {
-    let mut s = file_name;
-    let mut stripped_split = false;
-    let mut stripped_archive = false;
+    let Some((prefix, ext)) = file_name.rsplit_once('.') else {
+        return file_name;
+    };
+    let stem = if is_split_volume_extension(ext) {
+        strip_known_archive_extension(prefix).unwrap_or(prefix)
+    } else if let Some(stem) = strip_known_archive_extension(file_name) {
+        stem
+    } else {
+        // For ordinary files, preserve dotfiles and any preceding .partN.
+        return if prefix.is_empty() { file_name } else { prefix };
+    };
 
-    // Step 1: Strip outer split-volume suffixes (e.g. `.001`, `.0001`, `.r00`, `.z01`).
-    if let Some((prefix, ext)) = s.rsplit_once('.') {
-        if is_split_volume_extension(ext) {
-            s = prefix;
-            stripped_split = true;
-        }
+    match stem.rsplit_once('.') {
+        Some((prefix, part)) if is_part_volume_marker(part) => prefix,
+        _ => stem,
     }
-
-    // Step 2: Strip compound `.tar.<comp>` extensions (case-insensitive).
-    if let Some(prefix) = strip_compound_tar_extension(s) {
-        s = prefix;
-        stripped_archive = true;
-    } else if let Some((prefix, ext)) = s.rsplit_once('.') {
-        if is_known_archive_extension(ext) {
-            s = prefix;
-            stripped_archive = true;
-        } else if !stripped_split && !prefix.is_empty() {
-            // Standard single-extension fallback when no split or known archive suffix matched.
-            s = prefix;
-        }
-    }
-
-    // Step 3: Strip multi-part markers like `.part1`, `.part01`, `.part001` when an archive or
-    // split suffix was stripped (e.g. `foo.part1.rar` -> `foo`, `foo.part01.7z.001` -> `foo`).
-    if stripped_archive || stripped_split {
-        if let Some((prefix, part_seg)) = s.rsplit_once('.') {
-            if is_part_volume_marker(part_seg) {
-                s = prefix;
-            }
-        }
-    }
-
-    s
 }
 
 fn is_split_volume_extension(ext: &str) -> bool {
@@ -339,98 +309,26 @@ fn is_part_volume_marker(seg: &str) -> bool {
         && bytes[4..].iter().all(|b| b.is_ascii_digit())
 }
 
-fn strip_compound_tar_extension(name: &str) -> Option<&str> {
-    let (before_comp, comp_ext) = name.rsplit_once('.')?;
-    if !is_tar_compression_extension(comp_ext) {
-        return None;
+fn strip_known_archive_extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "gz" | "gzip" | "bz2" | "bzip2" | "xz" | "zst" | "zstd" | "lz4" | "lz5" | "lzma" | "lz"
+        | "lzo" | "br" | "brotli" | "z" | "lizard" => {
+            if let Some((base, tar)) = stem.rsplit_once('.') {
+                if tar.eq_ignore_ascii_case("tar") {
+                    return Some(base);
+                }
+            }
+            // The .Z suffix is recognized only in .tar.Z.
+            (ext != "z").then_some(stem)
+        }
+        "7z" | "zip" | "zipx" | "rar" | "tar" | "iso" | "cab" | "tgz" | "tbz" | "tbz2" | "txz"
+        | "tzst" | "tzstd" | "tlz" | "exe" | "sfx" | "wim" | "esd" | "swm" | "dmg" | "rpm"
+        | "deb" | "cpio" | "xar" | "arj" | "lzh" | "lha" | "chm" | "msi" | "apk" | "jar"
+        | "war" | "ear" | "xpi" | "whl" | "ipa" | "epub" | "cbz" | "cbr" | "cb7" => Some(stem),
+        _ => None,
     }
-    let (before_tar, tar_ext) = before_comp.rsplit_once('.')?;
-    if tar_ext.eq_ignore_ascii_case("tar") {
-        Some(before_tar)
-    } else {
-        None
-    }
-}
-
-fn is_tar_compression_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "gz" | "gzip"
-            | "bz2"
-            | "bzip2"
-            | "xz"
-            | "zst"
-            | "zstd"
-            | "lz4"
-            | "lz5"
-            | "lzma"
-            | "lz"
-            | "lzo"
-            | "br"
-            | "brotli"
-            | "z"
-            | "lizard"
-    )
-}
-
-fn is_known_archive_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "7z" | "zip"
-            | "zipx"
-            | "rar"
-            | "tar"
-            | "gz"
-            | "gzip"
-            | "bz2"
-            | "bzip2"
-            | "xz"
-            | "zst"
-            | "zstd"
-            | "br"
-            | "brotli"
-            | "lz4"
-            | "lz5"
-            | "lizard"
-            | "lzma"
-            | "lz"
-            | "lzo"
-            | "iso"
-            | "cab"
-            | "tgz"
-            | "tbz"
-            | "tbz2"
-            | "txz"
-            | "tzst"
-            | "tzstd"
-            | "tlz"
-            | "exe"
-            | "sfx"
-            | "wim"
-            | "esd"
-            | "swm"
-            | "dmg"
-            | "rpm"
-            | "deb"
-            | "cpio"
-            | "xar"
-            | "arj"
-            | "lzh"
-            | "lha"
-            | "chm"
-            | "msi"
-            | "apk"
-            | "jar"
-            | "war"
-            | "ear"
-            | "xpi"
-            | "whl"
-            | "ipa"
-            | "epub"
-            | "cbz"
-            | "cbr"
-            | "cb7"
-    )
 }
 
 fn is_trim_whitespace(c: char) -> bool {
@@ -1246,17 +1144,30 @@ mod tests {
     fn derives_clean_stems_for_compound_and_multipart_archives() {
         let cases = [
             ("foo.zip", "foo"),
-            ("foo.7z", "foo"),
-            ("foo.tar.gz", "foo"),
-            ("foo.tar.zst", "foo"),
+            ("foo.tar.Z", "foo"),
+            ("foo.Z.001", "foo.Z"),
+            ("foo.part1.txt", "foo.part1"),
             ("foo.tar.bz2", "foo"),
             ("foo.tar.xz", "foo"),
             ("foo.TAR.GZ", "foo"),
+            ("foo.tar.zstd", "foo"),
+            ("foo.tar.lz4", "foo"),
+            ("foo.tar.lz5", "foo"),
+            ("foo.tar.br", "foo"),
+            ("foo.tar.lizard", "foo"),
+            // A split suffix distinguishes known formats from the generic extension fallback.
+            ("foo.iso.001", "foo"),
+            ("foo.cab.001", "foo"),
+            ("foo.wim.001", "foo"),
+            ("foo.tgz.001", "foo"),
+            ("foo.txz.001", "foo"),
+            ("foo.tbz2.001", "foo"),
+            ("foo.tzst.001", "foo"),
             ("foo.part1.rar", "foo"),
             ("foo.part01.rar", "foo"),
             ("foo.PART001.RAR", "foo"),
-            ("foo.7z.001", "foo"),
             ("foo.zip.001", "foo"),
+            ("foo.tar.001", "foo"),
             ("foo.tar.gz.001", "foo"),
             ("foo.tar.zst.001", "foo"),
             ("foo.part01.7z.001", "foo"),
@@ -1268,17 +1179,14 @@ mod tests {
             ("release.v1.2.3.001", "release.v1.2.3"),
             ("backup.2026.part2.rar", "backup.2026"),
             ("/some/dir/My Archive (2026).tar.zst", "My Archive (2026)"),
+            ("", "extracted"),
             (".zip", "extracted"),
             (".tar.gz", "extracted"),
             ("CON.zip", "CON_extracted"),
         ];
 
         for (input, expected) in cases {
-            assert_eq!(
-                derive_archive_stem(Path::new(input), "extracted"),
-                expected,
-                "failed for input '{input}'"
-            );
+            assert_eq!(strip_archive_stem(input), expected, "input: {input:?}");
         }
     }
 
@@ -1559,48 +1467,6 @@ mod tests {
         assert_eq!(plan_ci.strip_prefix, None);
         assert_eq!(plan_ci.root_item_count, 1);
         assert_eq!(plan_ci.single_root_name.as_deref(), Some("Foo"));
-    }
-
-    #[test]
-    fn strip_archive_stem_handles_compound_multivolume_and_single_extensions() {
-        let cases = [
-            ("archive.tar.gz", "archive"),
-            ("archive.tar.xz", "archive"),
-            ("archive.tar.bz2", "archive"),
-            ("archive.tar.zst", "archive"),
-            ("archive.tar.zstd", "archive"),
-            ("archive.tar.lz4", "archive"),
-            ("archive.tar.lz5", "archive"),
-            ("archive.tar.br", "archive"),
-            ("archive.tar.lizard", "archive"),
-            ("archive.tgz", "archive"),
-            ("archive.txz", "archive"),
-            ("archive.tbz2", "archive"),
-            ("archive.tzst", "archive"),
-            ("foo.part01.rar", "foo"),
-            ("foo.part1.rar", "foo"),
-            ("foo.7z.001", "foo"),
-            ("foo.zip.001", "foo"),
-            ("foo.tar.001", "foo"),
-            ("foo.z01", "foo"),
-            ("foo.r00", "foo"),
-            ("pack.7z", "pack"),
-            ("pack.zip", "pack"),
-            ("pack.rar", "pack"),
-            ("pack.iso", "pack"),
-            ("pack.cab", "pack"),
-            ("pack.wim", "pack"),
-            (".zip", "extracted"),
-            ("", "extracted"),
-        ];
-
-        for (input, expected) in cases {
-            assert_eq!(
-                strip_archive_stem(input),
-                expected,
-                "unexpected strip_archive_stem for '{input}'"
-            );
-        }
     }
 
     #[test]

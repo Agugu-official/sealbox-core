@@ -76,10 +76,7 @@ pub(crate) fn make_throttled_progress_cb(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FfiProgressListener, ThrottleState, make_progress_cb, make_throttled_progress_cb,
-        progress_permille,
-    };
+    use super::{FfiProgressListener, ThrottleState, make_progress_cb, progress_permille};
     use crate::callbacks::FfiCancelToken;
     use crate::types::FfiProgressEvent;
     use sealbox_core::archive::ProgressEvent;
@@ -88,23 +85,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     type ProgressCallback = dyn Fn(ProgressEvent) + Send + Sync;
-
-    #[derive(Default)]
-    struct RecordingListener {
-        events: Mutex<Vec<FfiProgressEvent>>,
-    }
-
-    impl RecordingListener {
-        fn recorded(&self) -> Vec<FfiProgressEvent> {
-            self.events.lock().unwrap().clone()
-        }
-    }
-
-    impl FfiProgressListener for RecordingListener {
-        fn on_progress(&self, event: FfiProgressEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
 
     struct ReentrantListener {
         nested_cb: Mutex<Option<Weak<ProgressCallback>>>,
@@ -122,32 +102,19 @@ mod tests {
                     .as_ref()
                     .and_then(Weak::upgrade);
                 if let Some(cb) = nested {
-                    cb(ProgressEvent {
-                        completed_bytes: 100,
-                        total_bytes: 100,
-                        current_entry: "nested-final".to_string(),
-                    });
+                    cb(progress(100, 100));
                 }
             }
         }
     }
 
     #[test]
-    fn cancel_token_shares_state_with_cloned_core_token() {
-        let ffi_token = FfiCancelToken::new();
-        let core_token = ffi_token.inner().clone();
-
-        assert!(!ffi_token.is_cancelled());
-        assert!(!core_token.is_cancelled());
-
-        ffi_token.cancel();
-        assert!(ffi_token.is_cancelled());
-        assert!(core_token.is_cancelled());
-
-        let ffi_token_2 = FfiCancelToken::new();
-        let core_token_2 = ffi_token_2.inner().clone();
-        core_token_2.cancel();
-        assert!(ffi_token_2.is_cancelled());
+    fn cancelling_the_core_clone_is_visible_to_ffi() {
+        let token = FfiCancelToken::new();
+        let native = token.inner().clone();
+        assert!(!token.is_cancelled());
+        native.cancel();
+        assert!(token.is_cancelled());
     }
 
     #[test]
@@ -194,42 +161,12 @@ mod tests {
         }
         let token = FfiCancelToken::new();
         let native = token.inner().clone();
-        let listener = Arc::new(CancelOnProgress(token));
+        let listener = Arc::new(CancelOnProgress(token.clone()));
         let cb = make_progress_cb(Some(listener));
         assert!(!native.is_cancelled());
         cb(progress(1, 10));
         assert!(native.is_cancelled());
-    }
-
-    #[test]
-    fn terminal_event_is_always_delivered_even_below_step_and_interval() {
-        let listener = Arc::new(RecordingListener::default());
-        let cb = make_throttled_progress_cb(
-            Some(Arc::clone(&listener) as Arc<dyn FfiProgressListener>),
-            Duration::from_secs(60),
-        );
-
-        cb(ProgressEvent {
-            completed_bytes: 995,
-            total_bytes: 1_000,
-            current_entry: "almost".to_string(),
-        });
-        cb(ProgressEvent {
-            completed_bytes: 999,
-            total_bytes: 1_000,
-            current_entry: "throttled".to_string(),
-        });
-        cb(ProgressEvent {
-            completed_bytes: 1_000,
-            total_bytes: 1_000,
-            current_entry: "done".to_string(),
-        });
-
-        let events = listener.recorded();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].completed_bytes, 995);
-        assert_eq!(events[1].completed_bytes, 1_000);
-        assert_eq!(events[1].current_entry, "done");
+        assert!(token.is_cancelled());
     }
 
     #[test]
@@ -238,21 +175,13 @@ mod tests {
             nested_cb: Mutex::new(None),
             calls: AtomicUsize::new(0),
         });
-        let cb: Arc<ProgressCallback> = Arc::new(make_throttled_progress_cb(
-            Some(Arc::clone(&listener) as Arc<dyn FfiProgressListener>),
-            Duration::from_secs(60),
-        ));
+        let cb: Arc<ProgressCallback> = Arc::new(make_progress_cb(Some(listener.clone())));
         *listener
             .nested_cb
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&cb));
 
-        cb(ProgressEvent {
-            completed_bytes: 0,
-            total_bytes: 100,
-            current_entry: "outer-start".to_string(),
-        });
-
+        cb(progress(0, 100));
         assert_eq!(listener.calls.load(Ordering::SeqCst), 2);
     }
 }

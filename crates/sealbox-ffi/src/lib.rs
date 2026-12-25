@@ -144,10 +144,12 @@ mod native;
 mod tests {
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use super::*;
+    use sealbox_core::archive::ProgressEvent;
 
     struct TestDir(PathBuf);
 
@@ -207,16 +209,12 @@ mod tests {
         }
     }
 
-    struct RecordingProgress {
-        calls: AtomicUsize,
-        last_bytes: AtomicU64,
-    }
+    #[derive(Default)]
+    struct RecordingProgress(Mutex<Vec<FfiProgressEvent>>);
 
     impl FfiProgressListener for RecordingProgress {
         fn on_progress(&self, event: FfiProgressEvent) {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            self.last_bytes
-                .store(event.completed_bytes, Ordering::Relaxed);
+            self.0.lock().unwrap().push(event);
         }
     }
 
@@ -608,11 +606,7 @@ mod tests {
 
         let out_dir = dir.path().join("out");
         fs::create_dir_all(&out_dir).unwrap();
-        let progress = Arc::new(RecordingProgress {
-            calls: AtomicUsize::new(0),
-            last_bytes: AtomicU64::new(0),
-        });
-        let listener: Arc<dyn FfiProgressListener> = progress.clone();
+        let progress = Arc::new(RecordingProgress::default());
         ffi_engine
             .extract_path_with_vault_record(
                 archive_path.to_string_lossy().into(),
@@ -628,26 +622,22 @@ mod tests {
                     filter_junk: false,
                 },
                 Arc::clone(&cancel),
-                Some(listener),
+                Some(progress.clone()),
             )
             .unwrap();
-        assert!(progress.calls.load(Ordering::Relaxed) > 0);
+        assert!(!progress.0.lock().unwrap().is_empty());
         assert_eq!(
             fs::read(out_dir.join("docs").join("note.txt")).unwrap(),
             src_bytes
         );
 
-        let test_progress = Arc::new(RecordingProgress {
-            calls: AtomicUsize::new(0),
-            last_bytes: AtomicU64::new(0),
-        });
         ffi_engine
             .test_archive_path(
                 archive_path.to_string_lossy().into(),
                 Some("correct-horse-battery-staple".into()),
                 0,
                 cancel,
-                Some(test_progress),
+                Some(progress),
             )
             .unwrap();
     }
@@ -724,33 +714,45 @@ mod tests {
 
     #[test]
     fn progress_callback_throttles_burst_and_flushes_completion() {
-        use sealbox_core::archive::ProgressEvent;
-        use std::time::Duration;
+        let recorder = Arc::new(RecordingProgress::default());
+        let cb = cancel_progress::make_throttled_progress_cb(Some(recorder.clone()), Duration::MAX);
 
-        let recorder = Arc::new(RecordingProgress {
-            calls: AtomicUsize::new(0),
-            last_bytes: AtomicU64::new(0),
-        });
-        let listener: Arc<dyn FfiProgressListener> = recorder.clone();
-        // Large interval ensures throttling is driven deterministically by the 1% delta + completion rule.
-        let cb = cancel_progress::make_throttled_progress_cb(Some(listener), Duration::from_secs(60));
-
-        let total = 10_000u64;
-        for i in 1..=total {
+        // The last 1% step lands at 991, so only the completion rule can deliver 1,000.
+        let total = 1_000u64;
+        for completed_bytes in 1..=total {
             cb(ProgressEvent {
-                completed_bytes: i,
+                completed_bytes,
                 total_bytes: total,
-                current_entry: "file.bin".into(),
+                current_entry: String::new(),
             });
         }
 
-        let calls = recorder.calls.load(Ordering::Relaxed);
+        let events = recorder.0.lock().unwrap();
         assert!(
-            calls <= 105,
-            "expected <= 105 throttled callbacks for 10k events, got {calls}"
+            (100..=105).contains(&events.len()),
+            "got {} callbacks",
+            events.len()
         );
-        assert!(calls >= 100, "expected every 1% step and completion");
-        assert_eq!(recorder.last_bytes.load(Ordering::Relaxed), total);
+        assert_eq!(events.last().unwrap().completed_bytes, total);
+    }
+
+    #[test]
+    fn terminal_event_is_always_delivered_even_below_step_and_interval() {
+        let recorder = Arc::new(RecordingProgress::default());
+        let cb = cancel_progress::make_throttled_progress_cb(Some(recorder.clone()), Duration::MAX);
+        for (completed_bytes, entry) in [(995, "almost"), (999, "throttled"), (1_000, "done")] {
+            cb(ProgressEvent {
+                completed_bytes,
+                total_bytes: 1_000,
+                current_entry: entry.into(),
+            });
+        }
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].completed_bytes, 995);
+        assert_eq!(events[1].completed_bytes, 1_000);
+        assert_eq!(events[1].current_entry, "done");
     }
 
     #[test]
