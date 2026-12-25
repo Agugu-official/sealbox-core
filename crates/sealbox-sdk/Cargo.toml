@@ -3,7 +3,7 @@ name = "sealbox-sdk"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "Apache-2.0 OR MIT"
+license.workspace = true
 description = "UI-independent archive and vault workflows for native SealBox clients."
 
 [features]

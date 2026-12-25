@@ -5,14 +5,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sealbox_core::{sevenzip::SevenZipEngine, sfx::SfxFlavor};
 
-pub(crate) fn workspace_native_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let flavor = if cfg!(feature = "foss") { "win-x64-foss" } else { "win-x64" };
-    manifest_dir.join("../../build/native").join(flavor)
-}
+#[path = "../support/native.rs"]
+mod native;
 
 pub(crate) fn workspace_native_dll() -> PathBuf {
-    workspace_native_dir().join("7z.dll")
+    native::library(cfg!(feature = "foss"))
+}
+
+pub(crate) fn workspace_native_dir() -> PathBuf {
+    workspace_native_dll().parent().unwrap().to_owned()
 }
 
 pub(crate) fn workspace_native_sfx_stub(flavor: SfxFlavor) -> PathBuf {

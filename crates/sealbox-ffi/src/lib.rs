@@ -137,6 +137,10 @@ pub fn generate_keyfile(dest_path: String, size_bytes: u64) -> Result<String, Ff
 }
 
 #[cfg(test)]
+#[path = "../../sealbox-core/tests/support/native.rs"]
+mod native;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
@@ -144,14 +148,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-
-    fn native_dll() -> PathBuf {
-        let flavor = if cfg!(feature = "foss") { "win-x64-foss" } else { "win-x64" };
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../build/native")
-            .join(flavor)
-            .join("7z.dll")
-    }
 
     struct TestDir(PathBuf);
 
@@ -503,9 +499,9 @@ mod tests {
             sevenzip::SevenZipEngine,
         };
 
-        let dll_path = native_dll();
+        let dll_path = native::library(cfg!(feature = "foss"));
         if !dll_path.is_file() {
-            println!("Skipping native 7z.dll FFI E2E: {} not found", dll_path.display());
+            println!("Skipping native FFI E2E: {} not found", dll_path.display());
             return;
         }
 
@@ -772,11 +768,10 @@ mod tests {
             sevenzip::SevenZipEngine,
         };
 
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let foss_dll = root.join("build").join("native").join("win-x64-foss").join("7z.dll");
+        let foss_dll = native::library(true);
         if !foss_dll.is_file() {
             println!(
-                "Skipping FOSS native 7z.dll FFI E2E: {} not found",
+                "Skipping FOSS native FFI E2E: {} not found",
                 foss_dll.display()
             );
             return;
@@ -786,7 +781,7 @@ mod tests {
             .expect("load FOSS 7z.dll");
         assert!(foss_engine.format_count() > 0);
 
-        let full_dll = root.join("build").join("native").join("win-x64").join("7z.dll");
+        let full_dll = native::library(false);
         if full_dll.is_file() {
             let full_engine = FfiArchiveEngine::load(full_dll.to_string_lossy().into())
                 .expect("load full 7z.dll");
@@ -977,7 +972,7 @@ mod tests {
                 Err(FfiError::UnsupportedFormat { .. })
             ));
 
-            let dll_path = native_dll();
+            let dll_path = native::library(cfg!(feature = "foss"));
             if dll_path.is_file() {
                 let ffi_engine = FfiArchiveEngine::load(dll_path.to_string_lossy().into()).unwrap();
                 let dir = TestDir::new("non-unix-fd");

@@ -20,6 +20,17 @@ $outDir = if ($Foss) {
     Join-Path $repoRoot "build\native\win-$Arch"
 }
 
+function Copy-NativeLibrary([string]$Path) {
+    $otherFlavor = if ($Foss) { "win-$Arch" } else { "win-$Arch-foss" }
+    $other = Join-Path $repoRoot "build\native\$otherFlavor\7z.dll"
+    if ((Test-Path -LiteralPath $other -PathType Leaf) -and
+        ((Get-FileHash -LiteralPath $other -Algorithm SHA256).Hash -eq
+         (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash)) {
+        throw "Full and FOSS 7z.dll are identical. Check the native build before staging."
+    }
+    Copy-Item -LiteralPath $Path -Destination (Join-Path $outDir "7z.dll") -Force
+}
+
 if (-not (Test-Path $vendorDir)) {
     if ($Upstream -eq "zstd") {
         Write-Host "Cloning mcmilk/7-Zip-zstd ($Tag)..."
@@ -105,7 +116,7 @@ if (-not $SkipMainDll) {
             if (Get-ChildItem -LiteralPath (Join-Path $bundleDir $fossObjDir) -Filter "Rar*.obj" -File) {
                 throw "Residual RAR object files detected in the FOSS object directory."
             }
-            Copy-Item $builtDll (Join-Path $outDir "7z.dll") -Force
+            Copy-NativeLibrary -Path $builtDll
             $sizeMb = [math]::Round((Get-Item (Join-Path $outDir "7z.dll")).Length / 1MB, 2)
             Write-Host "Built FOSS: $(Join-Path $outDir '7z.dll') ($sizeMb MB)"
         } finally {
@@ -123,7 +134,7 @@ if (-not $SkipMainDll) {
             throw "Expected 7z.dll not found at $builtDll"
         }
 
-        Copy-Item $builtDll (Join-Path $outDir "7z.dll") -Force
+        Copy-NativeLibrary -Path $builtDll
         $sizeMb = [math]::Round((Get-Item (Join-Path $outDir "7z.dll")).Length / 1MB, 2)
         Write-Host "Built: $(Join-Path $outDir '7z.dll') ($sizeMb MB)"
     }

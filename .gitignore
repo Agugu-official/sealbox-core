@@ -22,19 +22,6 @@ cmake-build-*/
 # Keep checked-in third-party/vendor scripts or explicit configs, ignore downloaded SDKs
 /vendor/7zip/
 
-# Android / Gradle
-/android/.gradle/
-/android/local.properties
-/android/.idea/
-# Generated Kotlin UniFFI bindings (android/scripts/build-android-native.ps1)
-/android/app/src/main/java/uniffi/
-*.apk
-*.aab
-*.ap_
-*.dex
-*.keystore
-*.jks
-
 # macOS / Windows / Linux OS artifacts
 .DS_Store
 Thumbs.db

@@ -36,21 +36,11 @@ impl Drop for TestWorkspace {
     }
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn native_dir() -> PathBuf {
-    let flavor = if cfg!(feature = "foss") { "win-x64-foss" } else { "win-x64" };
-    workspace_root().join("build/native").join(flavor)
-}
+#[path = "../../sealbox-core/tests/support/native.rs"]
+mod native;
 
 fn native_7z_dll() -> Option<PathBuf> {
-    let dll = native_dir().join("7z.dll");
+    let dll = native::library(cfg!(feature = "foss"));
     if !dll.is_file() {
         eprintln!("Skipping engine CLI E2E: {} not found", dll.display());
         return None;
@@ -61,7 +51,7 @@ fn native_7z_dll() -> Option<PathBuf> {
 }
 
 fn native_console_sfx() -> Option<PathBuf> {
-    let p = native_dir().join("7zCon.sfx");
+    let p = native::library(cfg!(feature = "foss")).with_file_name("7zCon.sfx");
     p.is_file().then_some(p)
 }
 
@@ -1493,7 +1483,7 @@ fn build_synthetic_zip_cli(entries: &[(&str, &[u8])]) -> Vec<u8> {
 #[test]
 fn cli_stderr_and_vault_list_sanitize_ansi_esc_and_bidi_rlo() {
     let Some(lib) = native_7z_dll() else {
-        eprintln!("Skipping cli_stderr_and_vault_list_sanitize_ansi_esc_and_bidi_rlo: 7z.dll not found");
+        eprintln!("Skipping cli_stderr_and_vault_list_sanitize_ansi_esc_and_bidi_rlo: native 7-Zip library not found");
         return;
     };
 
@@ -1587,7 +1577,7 @@ fn cli_stderr_and_vault_list_sanitize_ansi_esc_and_bidi_rlo() {
 fn cli_convert_warns_when_dropping_source_encryption_and_supports_password_stdin() {
     let Some(lib) = native_7z_dll() else {
         eprintln!(
-            "Skipping cli_convert_warns_when_dropping_source_encryption_and_supports_password_stdin: 7z.dll not found"
+            "Skipping cli_convert_warns_when_dropping_source_encryption_and_supports_password_stdin: native 7-Zip library not found"
         );
         return;
     };

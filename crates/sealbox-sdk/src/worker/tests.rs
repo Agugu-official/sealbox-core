@@ -946,21 +946,15 @@ fn manual_vault_jobs_round_trip_only_metadata() {
     assert!(vault.list_records().unwrap().is_empty());
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "../../../sealbox-core/tests/support/native.rs"]
+mod native;
+
 mod native_jobs {
     use super::*;
     use crate::{ArchiveDiffOptions, ExtractOptions, GrepPattern, SevenZipEngine};
 
     fn native_engine() -> Option<SevenZipEngine> {
-        let dir = if crate::FOSS {
-            "win-x64-foss"
-        } else {
-            "win-x64"
-        };
-        let dll = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../build/native")
-            .join(dir)
-            .join("7z.dll");
+        let dll = native::library(crate::FOSS);
         if !dll.is_file() {
             eprintln!("Skipping SDK E2E: {} not found", dll.display());
             return None;

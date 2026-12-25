@@ -1,4 +1,4 @@
-# SealBox 架构设计文档
+# SealBox Core 架构
 
 ## 1. 分层原则
 
@@ -13,9 +13,9 @@
    - `sealbox-desktop → sealbox-sdk → sealbox-core → sealbox-7z-sys`。SDK 执行开包、压缩、解压、预览、工具箱与密码本任务。普通压缩和隐私打包共用输入校验、密钥派生、取消和输出统计。
    - SDK 按需公开领域值对象和会话句柄，复用核心类型。进度和结果通过回调传递。工作线程不能依赖 Slint、平台窗口或桌面配置目录。错误日志统一使用 `summarize_error_for_log`。
    - CLI 与 UniFFI 各自直接依赖核心。Android 的接口类型及 Kotlin 绑定由 `sealbox-ffi` 负责。
-4. **前端负责展示和平台适配**
-   - **桌面端（Win/macOS/Linux）** 使用 Slint 管理交互、可见行、窗口和系统集成，只经 SDK 访问归档业务。回调需投递到事件循环并确认标签页和任务仍有效。
-   - **Android 端**：`android/` 使用 Kotlin 原生 UI 通过 UniFFI 调用 `sealbox-ffi`，获得最佳体积、内存控制及系统能力集成（SAF、Foreground Service、通知栏进度）。
+4. **消费者边界**
+   - [SealBox 产品仓](https://github.com/Agugu-official/SealBox)负责桌面、Android、操作系统集成和终端用户发行。桌面按版本标签依赖 SDK。Android 从同级检出的内核源码编译 UniFFI 和 7-Zip。
+   - SDK 不接收窗口句柄。进度、取消和结果经已有回调返回，UI 负责切回事件线程及检查标签页是否仍有效。
 
 ## 2. 性能与体积预算
 
@@ -43,11 +43,10 @@
 
 ## 4. 分平台 Release 与开源合规策略
 
-- **源码许可**　C++ 适配层、Rust 绑定、Core、SDK、CLI、FFI 采用 `Apache-2.0 OR MIT`。桌面前端源码采用 `GPL-3.0-or-later`，含 Slint 的桌面二进制按 GPLv3 分发。UniFFI 与动态库的条款见[第三方声明](../THIRD_PARTY_NOTICES.md)。
+- 自有代码采用 `Apache-2.0 OR MIT`。UniFFI 为 MPL-2.0。动态加载的 7-Zip 及各编解码器适用各自的条款，见[第三方声明](../THIRD_PARTY_NOTICES.md)。
 - **构建变体分离**　从顶层包启用 `foss`。SDK、Core 和底层绑定逐层传递特性，构建脚本据此设置 CMake 的 `SEALBOX_ENABLE_UNRAR`。混合选择会在编译期报错。
   - `full` 发行版：包含 UnRAR/RAR5 解压支持（GitHub Releases / 官网分发）；
   - `foss` 发行版：仅含 OSI 纯开源编解码器（适配 F-Droid 等纯开源渠道）。
-- **Windows**：便携版 ZIP + 安装包（规划中）+ 独立轻量 C++ COM 扩展（`sealbox_shell.dll` 负责 `IContextMenu` 右键菜单与右拖 `DragDropHandlers`、`sealbox_thumb.dll` 负责可选归档封面 `IThumbnailProvider`，单 DLL 严格 `< 100 KB`、纯 `HKCU` 零签名优先，源码预留 `IExplorerCommand` 扩展边界，绝不在资源管理器进程内拉起大运行时；详见 [platform/windows-shell/README.md](../platform/windows-shell/README.md)）。
-- **macOS**　CI 和预览包仅在手动选择 `include_macos` 时运行。签名公证与 Homebrew Cask 属于后续工作。
-- **Linux**：AppImage + Flatpak + `.desktop` 文件管理器右键动作。
-- **Android**：按 ABI 拆分 APK/AAB（主力 `arm64-v8a`），内置 NDK 编译的 `lib7z.so` 与 `libsealbox_ffi.so`。
+- Windows x64 和 Linux x64 的发布包各有两种变体。每包包含 CLI、对应动态库、许可文件和第三方声明，Windows 另带图形与控制台两个 SFX 模块。macOS 仅在手动选择时构建预览。
+- 发布标签必须等于工作区版本加 `v` 前缀。工作流先加载随包动态库，比较两轨的动态库，再发布四个文件与 `SHA256SUMS.txt`。同名发布不覆盖。
+- 仓库不编译桌面、Shell 扩展或 Android 安装包。上面的分发预算供产品端做集成回归核对。

@@ -6,10 +6,10 @@ members = [
     "crates/sealbox-sdk",
     "crates/sealbox-cli",
     "crates/sealbox-ffi",
-    "crates/sealbox-desktop",
 ]
 
 [workspace.package]
+license = "Apache-2.0 OR MIT"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
@@ -17,7 +17,6 @@ rust-version = "1.85"
 [workspace.dependencies]
 sealbox-7z-sys = { path = "crates/sealbox-7z-sys", features = ["native-engine"] }
 sealbox-core = { path = "crates/sealbox-core" }
-sealbox-sdk = { path = "crates/sealbox-sdk" }
 
 # Core & utilities
 log = "0.4"
@@ -49,17 +48,13 @@ md-5 = "0.10"
 # Lightweight image decoding (pure Rust, minimal format set)
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 
-# CLI, FFI & Desktop UI
+# CLI, FFI and native integration
 clap = { version = "4.6.10", features = ["derive"] }
 uniffi = { version = "0.33.0", default-features = false }
-slint = { version = "1.19.1", default-features = false }
-slint-build = "1.19.1"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
-windows-sys = "0.61"
 cmake = "0.1.58"
 
-# Size & speed optimized release profile for desktop and mobile distribution:
-# Default to size optimization + fat LTO for SDK orchestration and UI/CLI glue, while keeping archive/crypto hot paths at opt-level 3.
+# Size & speed optimized release profile for native distribution
+# Default to size optimization + fat LTO for SDK orchestration and CLI glue, while keeping archive/crypto hot paths at opt-level 3.
 [profile.release]
 opt-level = "z"
 lto = "fat"
