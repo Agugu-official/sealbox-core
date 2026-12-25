@@ -22,7 +22,7 @@
 //! ZIP AES-256 implementations (including upstream 7-Zip).
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
@@ -57,70 +57,6 @@ pub const MAX_KEYFILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Recommended default size (in bytes) when generating a new random keyfile.
 pub const DEFAULT_KEYFILE_BYTES: usize = 256;
-
-#[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0o0100000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        ))
-    ))]
-    {
-        // Covers x86, x86_64, riscv32, riscv64, s390x, loongarch64, mips/mips64, sparc/sparc64.
-        0o0400000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        0
-    }
-}
-
-#[cfg(windows)]
-const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
@@ -301,7 +237,7 @@ pub fn derive_2fa_password(
 ///
 /// - Enforces `MIN_KEYFILE_BYTES (32) <= size_bytes <= MAX_KEYFILE_BYTES (16 MiB)`
 ///   (recommended: 64–4096 bytes).
-/// - Uses [`OpenOptions::create_new`] (`create_new(true)`) with non-following OS flags
+/// - Uses [`std::fs::OpenOptions::create_new`] (`create_new(true)`) with non-following OS flags
 ///   (`O_NOFOLLOW` on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) to atomically refuse
 ///   overwriting existing files or following symlinks/reparse points.
 /// - On Unix platforms, creates the keyfile with restrictive `0o600` permissions.
@@ -331,19 +267,7 @@ pub fn generate_keyfile(dest_path: &Path, size_bytes: usize) -> Result<String> {
         )));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(unix_o_nofollow());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = opts.open(dest_path)?;
+    let mut file = crate::security::create_file_exclusive(dest_path)?;
 
     let fd_meta = file.metadata()?;
     if crate::security::is_symlink_or_reparse(&fd_meta) || !fd_meta.is_file() {

@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Bound::Included;
 
 use serde::{Deserialize, Serialize};
 
@@ -59,33 +61,38 @@ pub struct DirTreeEntry {
 
 impl VirtualTree {
     pub fn from_entries(entries: &[ArchiveEntry]) -> Self {
+        Self::from_entries_with_codepage(entries, CodepageId::Auto)
+    }
+
+    /// Remap one path at a time so a codepage change doesn't clone the archive.
+    pub fn from_entries_with_codepage(entries: &[ArchiveEntry], codepage: CodepageId) -> Self {
         let mut dirs: BTreeMap<String, BTreeMap<String, TreeNode>> = BTreeMap::new();
         dirs.entry(String::new()).or_default();
 
         for entry in entries {
-            let trimmed = entry.path.trim_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+            let path = match codepage {
+                CodepageId::Auto => Cow::Borrowed(entry.path.as_str()),
+                _ => Cow::Owned(remap_entry_path(&entry.path, codepage)),
+            };
+            let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
             let mut current_parent = String::new();
 
-            for (idx, part) in parts.iter().enumerate() {
-                let is_last = idx + 1 == parts.len();
+            while let Some(part) = parts.next() {
                 let full_path = if current_parent.is_empty() {
-                    (*part).to_string()
+                    part.to_owned()
                 } else {
                     format!("{current_parent}/{part}")
                 };
 
-                let parent_map = dirs.entry(current_parent.clone()).or_default();
-                if is_last {
-                    parent_map.insert(
-                        (*part).to_string(),
+                if parts.peek().is_none() {
+                    if entry.is_dir {
+                        dirs.entry(full_path.clone()).or_default();
+                    }
+                    dirs.entry(current_parent).or_default().insert(
+                        part.to_owned(),
                         TreeNode {
-                            name: (*part).to_string(),
-                            full_path: full_path.clone(),
+                            name: part.to_owned(),
+                            full_path,
                             is_dir: entry.is_dir,
                             entry_index: Some(entry.index),
                             size: entry.size,
@@ -96,27 +103,23 @@ impl VirtualTree {
                             is_symlink: entry.is_symlink,
                         },
                     );
-                    if entry.is_dir {
-                        dirs.entry(full_path.clone()).or_default();
-                    }
-                } else {
-                    parent_map
-                        .entry((*part).to_string())
-                        .or_insert_with(|| TreeNode {
-                            name: (*part).to_string(),
-                            full_path: full_path.clone(),
-                            is_dir: true,
-                            entry_index: None,
-                            size: 0,
-                            packed_size: 0,
-                            is_encrypted: false,
-                            modified_unix_secs: None,
-                            crc32: None,
-                            is_symlink: false,
-                        });
-                    dirs.entry(full_path.clone()).or_default();
+                    break;
                 }
-
+                dirs.entry(current_parent)
+                    .or_default()
+                    .entry(part.to_owned())
+                    .or_insert_with(|| TreeNode {
+                        name: part.to_owned(),
+                        full_path: full_path.clone(),
+                        is_dir: true,
+                        entry_index: None,
+                        size: 0,
+                        packed_size: 0,
+                        is_encrypted: false,
+                        modified_unix_secs: None,
+                        crc32: None,
+                        is_symlink: false,
+                    });
                 current_parent = full_path;
             }
         }
@@ -125,13 +128,8 @@ impl VirtualTree {
             .into_iter()
             .map(|(dir, children)| {
                 let mut list: Vec<TreeNode> = children.into_values().collect();
-                // Directories first, then natural case-insensitive name order with deterministic tie-break.
-                list.sort_by(|a, b| {
-                    b.is_dir
-                        .cmp(&a.is_dir)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                        .then_with(|| a.name.cmp(&b.name))
-                });
+                // Stable sort keeps the BTreeMap's exact spelling order on ties.
+                list.sort_by_cached_key(|node| (!node.is_dir, node.name.to_lowercase()));
                 (dir, list)
             })
             .collect();
@@ -140,29 +138,6 @@ impl VirtualTree {
             dirs: converted,
             total_entries: entries.len(),
         }
-    }
-
-    /// Builds a [`VirtualTree`] while remapping mojibake path components under `codepage`.
-    ///
-    /// When `codepage == CodepageId::Auto`, delegates directly to [`Self::from_entries`] without
-    /// modifying entry paths. Otherwise remaps each `/` path component via
-    /// [`crate::encoding::remap_mojibake_entry_name`] so desktop users can live-switch archive
-    /// codepages without re-reading disk.
-    pub fn from_entries_with_codepage(entries: &[ArchiveEntry], codepage: CodepageId) -> Self {
-        if codepage == CodepageId::Auto {
-            return Self::from_entries(entries);
-        }
-
-        let remapped: Vec<ArchiveEntry> = entries
-            .iter()
-            .map(|entry| {
-                let mut cloned = entry.clone();
-                cloned.path = remap_entry_path(&entry.path, codepage);
-                cloned
-            })
-            .collect();
-
-        Self::from_entries(&remapped)
     }
 
     pub fn total_entries(&self) -> usize {
@@ -186,6 +161,38 @@ impl VirtualTree {
         &items[offset..end]
     }
 
+    // Keep the normalized name for sorting without allocating a result list for counts.
+    fn matching_nodes<'a>(
+        &'a self,
+        dir_path: &str,
+        needle: &str,
+        global: bool,
+    ) -> impl Iterator<Item = (&'a TreeNode, String)> {
+        let dirs = if global {
+            self.dirs.range::<str, _>(..)
+        } else {
+            let key = dir_path.trim_matches('/');
+            self.dirs.range::<str, _>((Included(key), Included(key)))
+        };
+        dirs.flat_map(|(_, children)| children)
+            .filter_map(move |node| {
+                let name = node.name.to_lowercase();
+                (name.contains(needle)
+                    || (global && node.full_path.to_lowercase().contains(needle)))
+                .then_some((node, name))
+            })
+    }
+
+    /// Count the same matches as [`Self::list_dir_filtered_sorted`] without sorting.
+    pub fn dir_filtered_len(&self, dir_path: &str, query: &str, global_search: bool) -> usize {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.dir_len(dir_path);
+        }
+        self.matching_nodes(dir_path, &query.to_lowercase(), global_search)
+            .count()
+    }
+
     /// Lists entries for the current directory or across the entire archive, filtered by `query`
     /// and sorted by `(sort_col, sort_order)`.
     ///
@@ -204,38 +211,12 @@ impl VirtualTree {
         let needle = query.trim().to_lowercase();
         let is_global_active = global_search && !needle.is_empty();
 
-        let mut matched: Vec<(&TreeNode, String)> = if is_global_active {
-            self.dirs
-                .values()
-                .flat_map(|children| children.iter())
-                .filter_map(|node| {
-                    let name_lower = node.name.to_lowercase();
-                    if name_lower.contains(&needle)
-                        || node.full_path.to_lowercase().contains(&needle)
-                    {
-                        Some((node, name_lower))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            let key = dir_path.trim_matches('/');
-            let Some(items) = self.dirs.get(key) else {
-                return Vec::new();
-            };
-            items
-                .iter()
-                .filter_map(|node| {
-                    let name_lower = node.name.to_lowercase();
-                    if needle.is_empty() || name_lower.contains(&needle) {
-                        Some((node, name_lower))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        };
+        if needle.is_empty() && sort_col == SortColumn::Name && sort_order == SortOrder::Asc {
+            return self.list_dir_page(dir_path, 0, usize::MAX).iter().collect();
+        }
+        let mut matched: Vec<_> = self
+            .matching_nodes(dir_path, &needle, is_global_active)
+            .collect();
 
         matched.sort_by(|(a, a_lower), (b, b_lower)| {
             let group_ord = if is_global_active {

@@ -15,15 +15,13 @@ use sealbox_core::hash::HashAlgorithm;
 use sealbox_core::keyfile::generate_keyfile;
 use sealbox_core::par2::Par2CreateOptions;
 use sealbox_core::password::{PasswordVault, SecretPassword};
-use sealbox_core::preview::{PreviewContent, PreviewLimits};
+use sealbox_core::preview::{PreviewContent, PreviewLimits, preview_with_reader};
 use sealbox_core::recovery::RecoveryConfig;
 use sealbox_core::smart_extract::SmartExtractMode;
 use sealbox_core::vault::SqlitePasswordVault;
 use sealbox_core::vault_import::VaultImportFormat;
 
-use super::archive::{
-    build_update_operations, decode_preview_from_bytes, extract_impl, test_archive_impl,
-};
+use super::archive::{build_update_operations, extract_impl, test_archive_impl};
 use super::tools::password_recovery_impl;
 
 use super::*;
@@ -345,19 +343,14 @@ fn request_debug_output_never_leaks_plaintext_passwords() {
 }
 
 #[test]
-fn decode_preview_from_bytes_supports_text_hex_image_and_thumbnail() {
+fn preview_reader_supports_text_hex_image_and_thumbnail() {
     let limits = PreviewLimits::default();
 
     // 1. Text preview
     let text_entry = make_entry(0, "notes/readme.txt", 13, false);
-    let text_res = decode_preview_from_bytes(
-        &text_entry,
-        b"hello\nsealbox",
-        CodepageId::Utf8,
-        false,
-        &limits,
-        None,
-    )
+    let text_res = preview_with_reader(&text_entry, CodepageId::Utf8, false, &limits, None, |_| {
+        Ok(b"hello\nsealbox".to_vec())
+    })
     .unwrap();
     match text_res {
         PreviewContent::Text(tp) => {
@@ -369,9 +362,10 @@ fn decode_preview_from_bytes_supports_text_hex_image_and_thumbnail() {
     }
 
     // 2. Forced Hex preview
-    let hex_res =
-        decode_preview_from_bytes(&text_entry, b"ABCD", CodepageId::Auto, true, &limits, None)
-            .unwrap();
+    let hex_res = preview_with_reader(&text_entry, CodepageId::Auto, true, &limits, None, |_| {
+        Ok(b"ABCD".to_vec())
+    })
+    .unwrap();
     match hex_res {
         PreviewContent::Hex(hp) => {
             assert_eq!(hp.total_bytes_previewed, 4);
@@ -384,14 +378,9 @@ fn decode_preview_from_bytes_supports_text_hex_image_and_thumbnail() {
     // 3. Full image + downscaled thumbnail preview
     let bmp_bytes = synthetic_4x4_bmp();
     let img_entry = make_entry(1, "gallery/tile.bmp", bmp_bytes.len() as u64, false);
-    let full = decode_preview_from_bytes(
-        &img_entry,
-        &bmp_bytes,
-        CodepageId::Auto,
-        false,
-        &limits,
-        None,
-    )
+    let full = preview_with_reader(&img_entry, CodepageId::Auto, false, &limits, None, |_| {
+        Ok(bmp_bytes.clone())
+    })
     .unwrap();
     match full {
         PreviewContent::Image(img) => {
@@ -402,13 +391,13 @@ fn decode_preview_from_bytes_supports_text_hex_image_and_thumbnail() {
         other => panic!("expected Image preview, got {other:?}"),
     }
 
-    let thumb = decode_preview_from_bytes(
+    let thumb = preview_with_reader(
         &img_entry,
-        &bmp_bytes,
         CodepageId::Auto,
         false,
         &limits,
         Some((2, 2)),
+        |_| Ok(bmp_bytes),
     )
     .unwrap();
     match thumb {
@@ -423,8 +412,10 @@ fn decode_preview_from_bytes_supports_text_hex_image_and_thumbnail() {
 
     // 4. External-only classification
     let bin_entry = make_entry(2, "installer/setup.exe", 999, false);
-    let ext_only =
-        decode_preview_from_bytes(&bin_entry, &[], CodepageId::Auto, false, &limits, None).unwrap();
+    let ext_only = preview_with_reader(&bin_entry, CodepageId::Auto, false, &limits, None, |_| {
+        panic!("external previews must not extract bytes")
+    })
+    .unwrap();
     assert_eq!(
         ext_only,
         PreviewContent::ExternalOnly {

@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -14,9 +13,9 @@ use std::time::Instant;
 use sealbox_core::archive::{
     ArchiveEntry, ArchiveFormat, ArchiveSummary, CancelToken, CompressOptions, CompressionMethod,
     ConflictPolicy, ExtractOptions, ProgressEvent, UpdateOperation, collect_compress_items,
+    measure_output_size,
 };
 use sealbox_core::classifier::partition_for_high_speed;
-use sealbox_core::encoding::CodepageId;
 use sealbox_core::engine::{
     ArchiveEngine, ArchiveSource, NestedArchiveTemp, detect_single_inner_tar,
 };
@@ -24,9 +23,7 @@ use sealbox_core::filter::{ArchiveFilter, FilterOptions, collect_compress_items_
 use sealbox_core::keyfile::derive_2fa_password;
 use sealbox_core::password::SecretPassword;
 use sealbox_core::preview::{
-    DecodedImage, HexPreview, PreviewContent, PreviewKind, PreviewLimits, classify_preview_kind,
-    decode_image_from_bytes, decode_thumbnail_from_bytes, preview_hex_from_bytes,
-    preview_text_from_bytes,
+    DecodedImage, PreviewLimits, decode_thumbnail_from_bytes, preview_with_reader,
 };
 use sealbox_core::prober::{CandidateSource, pick_fastest_probe_entry};
 use sealbox_core::reproducible::{
@@ -37,7 +34,9 @@ use sealbox_core::security::{
 };
 use sealbox_core::sevenzip::{SevenZipEngine, SevenZipSession};
 use sealbox_core::sfx::create_sfx_archive;
-use sealbox_core::smart_extract::{SmartExtractMode, SmartExtractPolicy, plan_smart_extract};
+use sealbox_core::smart_extract::{
+    SmartExtractMode, SmartExtractPolicy, move_dir_contents_with_policy, plan_smart_extract,
+};
 use sealbox_core::vault::SqlitePasswordVault;
 use sealbox_core::{Result, SealBoxError};
 
@@ -905,22 +904,15 @@ pub(super) fn extract_impl(
                 )?;
                 let inner_dir = staging.path().join(&top_dir);
                 reject_if_symlink_or_reparse(&inner_dir)?;
-                match fs::symlink_metadata(&inner_dir) {
-                    Ok(meta) if meta.is_dir() => {
-                        move_dir_contents_with_policy(
-                            &inner_dir,
-                            &plan.effective_output_dir,
-                            conflict_policy,
-                        )?;
-                    }
-                    _ => {
-                        move_dir_contents_with_policy(
-                            staging.path(),
-                            &plan.effective_output_dir,
-                            conflict_policy,
-                        )?;
-                    }
-                }
+                let source_dir = match fs::symlink_metadata(&inner_dir) {
+                    Ok(meta) if meta.is_dir() => &inner_dir,
+                    _ => staging.path(),
+                };
+                move_dir_contents_with_policy(
+                    source_dir,
+                    &plan.effective_output_dir,
+                    conflict_policy,
+                )?;
                 staging.close()?;
                 (
                     plan.effective_output_dir,
@@ -1431,281 +1423,18 @@ fn preview_entry_impl(
         return Err(SealBoxError::Cancelled);
     }
 
-    let kind = classify_preview_kind(&req.entry, req.force_hex);
-    let content = match kind {
-        PreviewKind::ExternalOnly => decode_preview_from_bytes(
-            &req.entry,
-            &[],
-            req.codepage,
-            req.force_hex,
-            &req.limits,
-            req.thumbnail_max_size,
-        )?,
-        PreviewKind::Image => {
-            if req.limits.max_image_compressed_bytes == 0 {
-                return Err(SealBoxError::LimitExceeded(
-                    "max_image_compressed_bytes is 0".into(),
-                ));
-            }
-            if req.entry.size > req.limits.max_image_compressed_bytes {
-                return Err(SealBoxError::LimitExceeded(format!(
-                    "image entry size ({} bytes) exceeds preview limit ({} bytes)",
-                    req.entry.size, req.limits.max_image_compressed_bytes
-                )));
-            }
-            let bytes = session.extract_entry_to_mem(
-                req.entry.index,
-                req.limits.max_image_compressed_bytes,
-                cancel,
-            )?;
-            decode_preview_from_bytes(
-                &req.entry,
-                &bytes,
-                req.codepage,
-                req.force_hex,
-                &req.limits,
-                req.thumbnail_max_size,
-            )?
-        }
-        PreviewKind::Text => {
-            if req.limits.max_text_bytes == 0 {
-                PreviewContent::Text(preview_text_from_bytes(
-                    &[],
-                    req.codepage,
-                    req.entry.size > 0,
-                ))
-            } else {
-                let bytes = session.extract_entry_to_mem(
-                    req.entry.index,
-                    req.limits.max_text_bytes,
-                    cancel,
-                )?;
-                decode_preview_from_bytes(
-                    &req.entry,
-                    &bytes,
-                    req.codepage,
-                    req.force_hex,
-                    &req.limits,
-                    req.thumbnail_max_size,
-                )?
-            }
-        }
-        PreviewKind::Hex => {
-            if req.limits.max_hex_bytes == 0 {
-                PreviewContent::Hex(HexPreview {
-                    lines: Vec::new(),
-                    total_bytes_previewed: 0,
-                    truncated: req.entry.size > 0,
-                })
-            } else {
-                let bytes = session.extract_entry_to_mem(
-                    req.entry.index,
-                    req.limits.max_hex_bytes as u64,
-                    cancel,
-                )?;
-                decode_preview_from_bytes(
-                    &req.entry,
-                    &bytes,
-                    req.codepage,
-                    req.force_hex,
-                    &req.limits,
-                    req.thumbnail_max_size,
-                )?
-            }
-        }
-    };
+    let content = preview_with_reader(
+        &req.entry,
+        req.codepage,
+        req.force_hex,
+        &req.limits,
+        req.thumbnail_max_size,
+        |max_bytes| session.extract_entry_to_mem(req.entry.index, max_bytes, cancel),
+    )?;
 
     Ok(PreviewEntryResult {
         entry_index: req.entry.index,
         entry_path: req.entry.path,
         content,
     })
-}
-
-pub(super) fn decode_preview_from_bytes(
-    entry: &ArchiveEntry,
-    bytes: &[u8],
-    codepage: CodepageId,
-    force_hex: bool,
-    limits: &PreviewLimits,
-    thumbnail_max_size: Option<(u32, u32)>,
-) -> Result<PreviewContent> {
-    match classify_preview_kind(entry, force_hex) {
-        PreviewKind::ExternalOnly => {
-            let extension = if entry.is_dir {
-                String::new()
-            } else {
-                entry_extension_lower(&entry.path)
-            };
-            Ok(PreviewContent::ExternalOnly {
-                extension,
-                size: entry.size,
-            })
-        }
-        PreviewKind::Image => {
-            let decoded = match thumbnail_max_size {
-                Some((max_w, max_h)) => decode_thumbnail_from_bytes(bytes, max_w, max_h, limits)?,
-                None => decode_image_from_bytes(bytes, limits)?,
-            };
-            Ok(PreviewContent::Image(decoded))
-        }
-        PreviewKind::Text => {
-            let cap = usize::try_from(limits.max_text_bytes).unwrap_or(usize::MAX);
-            let view = &bytes[..bytes.len().min(cap)];
-            let truncated = bytes.len() > cap || entry.size > view.len() as u64;
-            Ok(PreviewContent::Text(preview_text_from_bytes(
-                view, codepage, truncated,
-            )))
-        }
-        PreviewKind::Hex => {
-            let mut hex = preview_hex_from_bytes(bytes, 0, limits.max_hex_bytes);
-            if entry.size > hex.total_bytes_previewed as u64 {
-                hex.truncated = true;
-            }
-            Ok(PreviewContent::Hex(hex))
-        }
-    }
-}
-
-fn entry_extension_lower(path: &str) -> String {
-    let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match leaf.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
-        _ => String::new(),
-    }
-}
-
-fn allocate_unique_rename_path(dst_path: &Path) -> Result<PathBuf> {
-    let parent = dst_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = dst_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| SealBoxError::UnsafePath(dst_path.display().to_string()))?;
-
-    let (stem, ext_suffix) = match file_name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
-        _ => (file_name.as_str(), String::new()),
-    };
-
-    for idx in 1u64..=100_000 {
-        let candidate = parent.join(format!("{stem}_{idx}{ext_suffix}"));
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => continue,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Err(err) => return Err(SealBoxError::Io(err)),
-        }
-    }
-
-    Err(SealBoxError::Io(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!(
-            "unable to allocate unique destination name for {}",
-            dst_path.display()
-        ),
-    )))
-}
-
-/// Moves extracted entries from a staging directory into `dst_dir` while enforcing
-/// [`ConflictPolicy`] and rejecting symlinks or Windows reparse points.
-fn move_dir_contents_with_policy(
-    src_dir: &Path,
-    dst_dir: &Path,
-    conflict_policy: ConflictPolicy,
-) -> Result<()> {
-    reject_if_symlink_or_reparse(src_dir)?;
-    let src_dir_meta = fs::symlink_metadata(src_dir)?;
-    if !src_dir_meta.is_dir() {
-        return Err(SealBoxError::UnsafePath(src_dir.display().to_string()));
-    }
-
-    reject_if_symlink_or_reparse(dst_dir)?;
-    match fs::symlink_metadata(dst_dir) {
-        Ok(dst_dir_meta) => {
-            if !dst_dir_meta.is_dir() {
-                return Err(SealBoxError::UnsafePath(dst_dir.display().to_string()));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dst_dir)?;
-        }
-        Err(err) => return Err(SealBoxError::Io(err)),
-    }
-
-    for entry_res in fs::read_dir(src_dir)? {
-        let entry = entry_res?;
-        let src_path = entry.path();
-        reject_if_symlink_or_reparse(&src_path)?;
-        let src_meta = fs::symlink_metadata(&src_path)?;
-
-        let dst_path = dst_dir.join(entry.file_name());
-        reject_if_symlink_or_reparse(&dst_path)?;
-        match fs::symlink_metadata(&dst_path) {
-            Ok(dst_meta) => {
-                if src_meta.is_dir() && dst_meta.is_dir() {
-                    move_dir_contents_with_policy(&src_path, &dst_path, conflict_policy)?;
-                    let _ = fs::remove_dir(&src_path);
-                } else {
-                    match conflict_policy {
-                        ConflictPolicy::Overwrite | ConflictPolicy::Ask => {
-                            if dst_meta.is_dir() {
-                                fs::remove_dir_all(&dst_path)?;
-                            } else {
-                                fs::remove_file(&dst_path)?;
-                            }
-                            fs::rename(&src_path, &dst_path)?;
-                        }
-                        ConflictPolicy::Skip => {}
-                        ConflictPolicy::AutoRename => {
-                            let renamed_dst = allocate_unique_rename_path(&dst_path)?;
-                            fs::rename(&src_path, &renamed_dst)?;
-                        }
-                        ConflictPolicy::OverwriteOlder => {
-                            let should_overwrite = match (src_meta.modified(), dst_meta.modified())
-                            {
-                                (Ok(src_t), Ok(dst_t)) => src_t > dst_t,
-                                _ => false,
-                            };
-                            if should_overwrite {
-                                if dst_meta.is_dir() {
-                                    fs::remove_dir_all(&dst_path)?;
-                                } else {
-                                    fs::remove_file(&dst_path)?;
-                                }
-                                fs::rename(&src_path, &dst_path)?;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                fs::rename(&src_path, &dst_path)?;
-            }
-            Err(err) => return Err(SealBoxError::Io(err)),
-        }
-    }
-    Ok(())
-}
-
-fn measure_output_size(output: &Path, is_split: bool) -> (u64, usize) {
-    if !is_split || output.exists() {
-        let size = fs::metadata(output).map_or(0, |m| m.len());
-        return (size, usize::from(output.exists()));
-    }
-
-    let mut total_bytes = 0u64;
-    let mut volumes = 0usize;
-    let base_os = output.as_os_str();
-    for idx in 1u32..=9999 {
-        let mut vol_os = base_os.to_os_string();
-        vol_os.push(format!(".{idx:03}"));
-        let vol_path = PathBuf::from(vol_os);
-        match fs::metadata(&vol_path) {
-            Ok(meta) => {
-                total_bytes = total_bytes.saturating_add(meta.len());
-                volumes += 1;
-            }
-            Err(_) => break,
-        }
-    }
-    (total_bytes, volumes)
 }

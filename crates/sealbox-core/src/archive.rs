@@ -241,6 +241,28 @@ pub fn collect_compress_items(inputs: &[std::path::PathBuf]) -> crate::Result<Ve
     Ok(items)
 }
 
+/// Bytes and volume count for a completed archive or a contiguous .001, .002, … set.
+pub fn measure_output_size(output: &std::path::Path, is_split: bool) -> (u64, usize) {
+    match std::fs::metadata(output) {
+        Ok(meta) => return (meta.len(), 1),
+        Err(_) if !is_split => return (0, 0),
+        Err(_) => {}
+    }
+
+    let mut total = 0u64;
+    let mut count = 0;
+    for index in 1..=9999 {
+        let mut volume = output.as_os_str().to_owned();
+        volume.push(format!(".{index:03}"));
+        let Ok(meta) = std::fs::metadata(volume) else {
+            break;
+        };
+        total = total.saturating_add(meta.len());
+        count += 1;
+    }
+    (total, count)
+}
+
 /// Returns `true` if `path` looks like a multi-volume archive segment (`.001`, `.part1.rar`,
 /// `.part01.rar`, `.z01`, `.r00`, etc.) or has a companion split volume on disk (`foo.zip` with
 /// `foo.z01`, or `foo.rar` with `foo.r00`).

@@ -75,6 +75,24 @@ impl Default for PreviewLimits {
     }
 }
 
+impl PreviewLimits {
+    /// Bound the extraction before loading any compressed image data into memory.
+    pub fn image_read_limit(&self, entry_size: u64) -> Result<u64> {
+        let limit = self.max_image_compressed_bytes;
+        if limit == 0 {
+            return Err(SealBoxError::LimitExceeded(
+                "max_image_compressed_bytes is 0".into(),
+            ));
+        }
+        if entry_size > limit {
+            return Err(SealBoxError::LimitExceeded(format!(
+                "image entry size ({entry_size} bytes) exceeds limit ({limit} bytes)"
+            )));
+        }
+        Ok(limit)
+    }
+}
+
 /// Decoded RGBA8 raster ready for upload to Slint (`SharedPixelBuffer`) or Android (`Bitmap`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedImage {
@@ -345,6 +363,29 @@ pub fn preview_archive_entry(
         return Err(SealBoxError::Cancelled);
     }
 
+    preview_with_reader(entry, codepage, force_hex, limits, None, |max_bytes| {
+        engine.extract_entry_to_mem(source, password, entry.index, max_bytes, cancel)
+    })
+}
+
+/// Decode a preview from either an engine or a live session. The reader must
+/// enforce the supplied byte limit and is called at most once.
+pub fn preview_with_reader(
+    entry: &ArchiveEntry,
+    codepage: CodepageId,
+    force_hex: bool,
+    limits: &PreviewLimits,
+    thumbnail: Option<(u32, u32)>,
+    read: impl FnOnce(u64) -> Result<Vec<u8>>,
+) -> Result<PreviewContent> {
+    // A zero text/hex budget means an empty preview, never an unlimited read.
+    let read_bounded = |limit| {
+        if limit == 0 {
+            Ok(Vec::new())
+        } else {
+            read(limit)
+        }
+    };
     match classify_preview_kind(entry, force_hex) {
         PreviewKind::ExternalOnly => {
             let extension = if entry.is_dir {
@@ -360,42 +401,15 @@ pub fn preview_archive_entry(
             })
         }
         PreviewKind::Image => {
-            if limits.max_image_compressed_bytes == 0 {
-                return Err(SealBoxError::LimitExceeded(
-                    "max_image_compressed_bytes is 0".into(),
-                ));
-            }
-            if entry.size > limits.max_image_compressed_bytes {
-                return Err(SealBoxError::LimitExceeded(format!(
-                    "image entry size ({} bytes) exceeds limit ({} bytes)",
-                    entry.size, limits.max_image_compressed_bytes
-                )));
-            }
-            let bytes = engine.extract_entry_to_mem(
-                source,
-                password,
-                entry.index,
-                limits.max_image_compressed_bytes,
-                cancel,
-            )?;
-            let decoded = decode_image_from_bytes(&bytes, limits)?;
+            let bytes = read_bounded(limits.image_read_limit(entry.size)?)?;
+            let decoded = match thumbnail {
+                Some((w, h)) => decode_thumbnail_from_bytes(&bytes, w, h, limits)?,
+                None => decode_image_from_bytes(&bytes, limits)?,
+            };
             Ok(PreviewContent::Image(decoded))
         }
         PreviewKind::Text => {
-            if limits.max_text_bytes == 0 {
-                return Ok(PreviewContent::Text(preview_text_from_bytes(
-                    &[],
-                    codepage,
-                    entry.size > 0,
-                )));
-            }
-            let bytes = engine.extract_entry_to_mem(
-                source,
-                password,
-                entry.index,
-                limits.max_text_bytes,
-                cancel,
-            )?;
+            let bytes = read_bounded(limits.max_text_bytes)?;
             let cap = usize::try_from(limits.max_text_bytes).unwrap_or(usize::MAX);
             let view = &bytes[..bytes.len().min(cap)];
             let truncated = bytes.len() > cap || entry.size > view.len() as u64;
@@ -404,20 +418,9 @@ pub fn preview_archive_entry(
             )))
         }
         PreviewKind::Hex => {
-            if limits.max_hex_bytes == 0 {
-                return Ok(PreviewContent::Hex(HexPreview {
-                    lines: Vec::new(),
-                    total_bytes_previewed: 0,
-                    truncated: entry.size > 0,
-                }));
-            }
-            let max_bytes = limits.max_hex_bytes as u64;
-            let bytes =
-                engine.extract_entry_to_mem(source, password, entry.index, max_bytes, cancel)?;
+            let bytes = read_bounded(limits.max_hex_bytes as u64)?;
             let mut hex = preview_hex_from_bytes(&bytes, 0, limits.max_hex_bytes);
-            if entry.size > hex.total_bytes_previewed as u64 {
-                hex.truncated = true;
-            }
+            hex.truncated |= entry.size > hex.total_bytes_previewed as u64;
             Ok(PreviewContent::Hex(hex))
         }
     }

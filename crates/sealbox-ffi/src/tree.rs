@@ -1,10 +1,6 @@
 use std::sync::{Arc, RwLock};
 
-use sealbox_core::{
-    archive::ArchiveEntry,
-    preview::list_image_entry_indices,
-    tree::{SortColumn, SortOrder, VirtualTree},
-};
+use sealbox_core::{archive::ArchiveEntry, preview::list_image_entry_indices, tree::VirtualTree};
 
 use crate::types::{
     FfiArchiveEntry, FfiBreadcrumb, FfiCodepage, FfiDirItem, FfiDirSidebarEntry, FfiSortColumn,
@@ -45,22 +41,26 @@ pub(crate) fn read_tree_filtered_sorted_page(
     offset: u64,
     limit: u64,
 ) -> Vec<FfiDirItem> {
-    let guard = tree.read().unwrap_or_else(|e| e.into_inner());
-    let matched = guard.list_dir_filtered_sorted(
-        dir_path,
-        query,
-        sort_col.into(),
-        sort_order.into(),
-        global_search,
-    );
-    let start = u64_to_usize(offset);
-    if start >= matched.len() {
+    if limit == 0 {
         return Vec::new();
     }
-    let end = start.saturating_add(u64_to_usize(limit)).min(matched.len());
-    matched[start..end]
-        .iter()
-        .map(|node| FfiDirItem::from(*node))
+    if query.trim().is_empty() && sort_col == FfiSortColumn::Name && sort_order == FfiSortOrder::Asc
+    {
+        return read_tree_dir_page(tree, dir_path, offset, limit);
+    }
+    let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .list_dir_filtered_sorted(
+            dir_path,
+            query,
+            sort_col.into(),
+            sort_order.into(),
+            global_search,
+        )
+        .into_iter()
+        .skip(u64_to_usize(offset))
+        .take(u64_to_usize(limit))
+        .map(FfiDirItem::from)
         .collect()
 }
 
@@ -71,9 +71,7 @@ pub(crate) fn read_tree_filtered_count(
     global_search: bool,
 ) -> u64 {
     let guard = tree.read().unwrap_or_else(|e| e.into_inner());
-    guard
-        .list_dir_filtered_sorted(dir_path, query, SortColumn::Name, SortOrder::Asc, global_search)
-        .len() as u64
+    guard.dir_filtered_len(dir_path, query, global_search) as u64
 }
 
 pub(crate) fn read_tree_sidebar(tree: &RwLock<VirtualTree>) -> Vec<FfiDirSidebarEntry> {

@@ -275,24 +275,6 @@ pub fn password_recovery_job<P, F>(
     );
 }
 
-fn infer_hash_algo_from_manifest_path(path: &Path) -> HashAlgorithm {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return HashAlgorithm::Sha256;
-    };
-    match ext.to_ascii_lowercase().as_str() {
-        "crc32" | "sfv" => HashAlgorithm::Crc32,
-        "crc64" => HashAlgorithm::Crc64Ecma,
-        "md5" | "md5sum" => HashAlgorithm::Md5,
-        "sha1" | "sha1sum" => HashAlgorithm::Sha1,
-        "sha256" | "sha256sum" => HashAlgorithm::Sha256,
-        "sha512" | "sha512sum" => HashAlgorithm::Sha512,
-        "b2b256" | "blake2b256" => HashAlgorithm::Blake2b256,
-        "b2sum" | "blake2b" | "blake2b512" => HashAlgorithm::Blake2b512,
-        "b3sum" | "blake3" | "b3" => HashAlgorithm::Blake3,
-        _ => HashAlgorithm::Sha256,
-    }
-}
-
 fn verify_manifest_impl(
     req: VerifyManifestRequest,
     cancel: &CancelToken,
@@ -303,7 +285,7 @@ fn verify_manifest_impl(
     let content = read_regular_file_to_string_bounded(&req.manifest_path, MAX_MANIFEST_FILE_BYTES)?;
     let algorithm = req
         .algorithm
-        .unwrap_or_else(|| infer_hash_algo_from_manifest_path(&req.manifest_path));
+        .unwrap_or_else(|| HashAlgorithm::from_manifest_path(&req.manifest_path));
     let base_dir = req.base_dir.unwrap_or_else(|| {
         req.manifest_path
             .parent()

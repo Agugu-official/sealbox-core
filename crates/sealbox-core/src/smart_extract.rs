@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::archive::ArchiveEntry;
+use crate::archive::{ArchiveEntry, ConflictPolicy};
 use crate::security::{
     is_bidi_control, is_safe_path_component, is_symlink_or_reparse,
     is_trailing_unicode_whitespace, is_windows_reserved_device_name, sanitize_archive_path,
@@ -454,6 +454,108 @@ fn resolve_subdir_collision(base_output_dir: &Path, desired: &str) -> Result<Str
 // ============================================================================
 // Multi-Volume Group Detection & Input Deduplication
 // ============================================================================
+
+/// Allocates a non-colliding sibling path (`stem_1.ext`, `stem_2.ext`, ...) for
+/// [`ConflictPolicy::AutoRename`], checking `symlink_metadata` so neither existing files nor
+/// symlinks/reparse points are clobbered.
+fn allocate_unique_rename_path(dst_path: &Path) -> Result<PathBuf> {
+    let parent = dst_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dst_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| SealBoxError::UnsafePath(dst_path.display().to_string()))?;
+
+    let (stem, ext_suffix) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
+        _ => (file_name.as_str(), String::new()),
+    };
+
+    for idx in 1u64..=100_000 {
+        let candidate = parent.join(format!("{stem}_{idx}{ext_suffix}"));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(SealBoxError::Io(err)),
+        }
+    }
+
+    Err(SealBoxError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "unable to allocate unique destination name for {}",
+            dst_path.display()
+        ),
+    )))
+}
+
+/// Merge a trusted staging directory into an extraction destination, refusing
+/// symlinks and reparse points on both sides. Skipped entries stay in staging.
+pub fn move_dir_contents_with_policy(
+    src_dir: &Path,
+    dst_dir: &Path,
+    policy: ConflictPolicy,
+) -> Result<()> {
+    let src = fs::symlink_metadata(src_dir)?;
+    if is_symlink_or_reparse(&src) || !src.is_dir() {
+        return Err(SealBoxError::UnsafePath(src_dir.display().to_string()));
+    }
+    match fs::symlink_metadata(dst_dir) {
+        Ok(meta) if is_symlink_or_reparse(&meta) || !meta.is_dir() => {
+            return Err(SealBoxError::UnsafePath(dst_dir.display().to_string()));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(dst_dir)?,
+        Err(err) => return Err(err.into()),
+    }
+
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src = entry.path();
+        let src_meta = fs::symlink_metadata(&src)?;
+        if is_symlink_or_reparse(&src_meta) {
+            return Err(SealBoxError::UnsafePath(src.display().to_string()));
+        }
+
+        let dst = dst_dir.join(entry.file_name());
+        let dst_meta = match fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::rename(&src, &dst)?;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if is_symlink_or_reparse(&meta) => {
+                return Err(SealBoxError::UnsafePath(dst.display().to_string()));
+            }
+            Ok(meta) => meta,
+        };
+        if src_meta.is_dir() && dst_meta.is_dir() {
+            move_dir_contents_with_policy(&src, &dst, policy)?;
+            let _ = fs::remove_dir(&src);
+            continue;
+        }
+
+        match policy {
+            ConflictPolicy::Skip => continue,
+            ConflictPolicy::AutoRename => {
+                fs::rename(&src, allocate_unique_rename_path(&dst)?)?;
+                continue;
+            }
+            ConflictPolicy::OverwriteOlder => {
+                if !matches!((src_meta.modified(), dst_meta.modified()), (Ok(s), Ok(d)) if s > d) {
+                    continue;
+                }
+            }
+            ConflictPolicy::Overwrite | ConflictPolicy::Ask => {}
+        }
+        if dst_meta.is_dir() {
+            fs::remove_dir_all(&dst)?;
+        } else {
+            fs::remove_file(&dst)?;
+        }
+        fs::rename(&src, &dst)?;
+    }
+    Ok(())
+}
 
 /// Multi-volume archive naming convention detected for a set of sibling files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

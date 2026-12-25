@@ -6,7 +6,7 @@
 //! (`.sha256`, `.md5`, `.b3sum`, etc.) with Zip-Slip / path-traversal protection.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -17,70 +17,6 @@ use serde::{Deserialize, Serialize};
 use crate::archive::CancelToken;
 use crate::security::{is_symlink_or_reparse, sanitize_archive_path};
 use crate::{Result, SealBoxError};
-
-#[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0o0100000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        ))
-    ))]
-    {
-        // Covers x86, x86_64, riscv32, riscv64, s390x, loongarch64, mips/mips64, sparc/sparc64.
-        0o0400000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    )))]
-    {
-        0
-    }
-}
-
-#[cfg(windows)]
-const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Streaming read buffer size (64 KiB) used by [`compute_file_hashes`].
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -136,6 +72,24 @@ impl HashAlgorithm {
             Self::Blake2b256 => "BLAKE2b-256",
             Self::Blake2b512 => "BLAKE2b-512",
             Self::Blake3 => "BLAKE3",
+        }
+    }
+
+    /// Infer the checksum format from a manifest suffix. Unknown formats use SHA-256.
+    pub fn from_manifest_path(path: &Path) -> Self {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return Self::Sha256;
+        };
+        match ext.to_ascii_lowercase().as_str() {
+            "crc32" | "sfv" => Self::Crc32,
+            "crc64" => Self::Crc64Ecma,
+            "md5" | "md5sum" => Self::Md5,
+            "sha1" | "sha1sum" => Self::Sha1,
+            "sha512" | "sha512sum" => Self::Sha512,
+            "b2b256" | "blake2b256" => Self::Blake2b256,
+            "b2sum" | "blake2b" | "blake2b512" => Self::Blake2b512,
+            "b3sum" | "blake3" | "b3" => Self::Blake3,
+            _ => Self::Sha256,
         }
     }
 
@@ -529,19 +483,7 @@ fn compute_file_hashes_no_follow(
         )));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow() | crate::security::unix_o_nonblock());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(path)?;
+    let file = crate::security::no_follow_options().read(true).open(path)?;
     hash_opened_file(path, file, algos, cancel, on_progress, true)
 }
 

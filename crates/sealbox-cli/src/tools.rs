@@ -8,7 +8,9 @@ use sealbox_core::{
     Result, SealBoxError,
     archive::CancelToken,
     engine::{ArchiveEngine, ArchiveSource},
-    hash::{ManifestVerifyStatus, compute_file_hashes, format_manifest, verify_manifest},
+    hash::{
+        HashAlgorithm, ManifestVerifyStatus, compute_file_hashes, format_manifest, verify_manifest,
+    },
     par2::{Par2CreateOptions, Par2FileStatus, create_par2_set, repair_par2_set, verify_par2_set},
     prober::pick_fastest_probe_entry,
     recovery::{RecoveryConfig, RecoveryStrategy, run_password_recovery},
@@ -19,9 +21,8 @@ use sealbox_core::{
 
 use crate::cli::{Diagnose7zArgs, HashArgs, Par2Action, PresetsAction, RecoverArgs, RepairArgs};
 use crate::helpers::{
-    default_par2_index_path, derive_manifest_rel_path, infer_hash_algo_from_manifest_path,
-    load_engine, parse_hash_algorithms, parse_par2_volume_scheme, parse_recovery_rules,
-    parse_shell_dialect,
+    default_par2_index_path, derive_manifest_rel_path, load_engine, parse_hash_algorithms,
+    parse_par2_volume_scheme, parse_recovery_rules, parse_shell_dialect,
 };
 
 pub(crate) fn cmd_hash(args: HashArgs) -> Result<()> {
@@ -41,7 +42,7 @@ pub(crate) fn cmd_hash(args: HashArgs) -> Result<()> {
                 }
                 parsed[0]
             }
-            None => infer_hash_algo_from_manifest_path(&manifest_path),
+            None => HashAlgorithm::from_manifest_path(&manifest_path),
         };
 
         let effective_base = args.base_dir.unwrap_or_else(|| {

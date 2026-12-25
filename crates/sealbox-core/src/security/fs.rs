@@ -86,7 +86,7 @@ const fn unix_o_nofollow() -> i32 {
 }
 
 #[cfg(unix)]
-pub(crate) const fn unix_o_nonblock() -> i32 {
+const fn unix_o_nonblock() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -218,7 +218,7 @@ const WIN_FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const WIN_FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
 
 
-pub(super) fn create_file_exclusive(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_file_exclusive(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -248,6 +248,23 @@ pub fn reject_if_symlink_or_reparse(path: &Path) -> Result<()> {
     }
 }
 
+/// Non-following flags for existing files, including O_NONBLOCK on Unix.
+/// The caller still checks metadata on the opened handle.
+pub(crate) fn no_follow_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts
+}
+
 /// Opens an existing regular file for reading without following symlinks or Windows reparse points,
 /// using `O_NONBLOCK` on Unix so named pipes (FIFOs) never block indefinitely, and verifying
 /// post-open handle metadata to eliminate local TOCTOU symlink/FIFO races.
@@ -266,20 +283,7 @@ pub fn open_regular_file_read_no_follow(path: &Path) -> Result<File> {
         )));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-
-    let file = opts.open(path).map_err(|err| {
+    let file = no_follow_options().read(true).open(path).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             SealBoxError::NotFound(path.display().to_string())
         } else if is_symlink_open_error(path, &err) {
@@ -455,7 +459,7 @@ pub(crate) fn create_exclusive_temp_sibling(
 /// with [`SealBoxError::UnsafePath`] without blocking.
 #[cfg(unix)]
 pub(crate) fn enforce_regular_file_mode_0600_if_present(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -473,11 +477,7 @@ pub(crate) fn enforce_regular_file_mode_0600_if_present(path: &Path) -> Result<(
         )));
     }
 
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(unix_o_nofollow() | unix_o_nonblock())
-        .open(path)
-    {
+    let file = match no_follow_options().read(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) if is_symlink_open_error(path, &e) => {
@@ -525,22 +525,6 @@ pub(super) fn create_dir_exclusive(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn open_file_write_no_follow(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    opts.open(path)
-}
-
 fn is_symlink_open_error(path: &Path, err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -563,11 +547,7 @@ pub(super) fn clear_readonly_file_no_follow(path: &Path) -> std::io::Result<bool
     let file = {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(unix_o_nofollow() | unix_o_nonblock())
-                .open(path)?
+            no_follow_options().read(true).open(path)?
         }
         #[cfg(windows)]
         {
@@ -613,11 +593,7 @@ fn clear_readonly_dir_no_follow(dir: &Path) {
     let opened = {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(unix_o_nofollow() | unix_o_nonblock())
-                .open(dir)
+            no_follow_options().read(true).open(dir)
         }
         #[cfg(windows)]
         {
@@ -664,13 +640,13 @@ pub(super) fn overwrite_file_with_zeros(path: &Path, max_shred_bytes: Option<u64
         return Ok(0);
     }
 
-    let mut file = match open_file_write_no_follow(path) {
+    let mut file = match no_follow_options().write(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) if is_symlink_open_error(path, &e) => return Ok(0),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             match clear_readonly_file_no_follow(path) {
-                Ok(true) => match open_file_write_no_follow(path) {
+                Ok(true) => match no_follow_options().write(true).open(path) {
                     Ok(f) => f,
                     Err(e2) if e2.kind() == ErrorKind::NotFound => return Ok(0),
                     Err(e2) if is_symlink_open_error(path, &e2) => return Ok(0),

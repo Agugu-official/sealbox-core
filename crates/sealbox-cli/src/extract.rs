@@ -18,14 +18,14 @@ use sealbox_core::{
         SecureTempDir, ZipBombAssessment, ZipBombPolicy, ZipBombTracker, assess_archive_bomb_risk,
         is_symlink_or_reparse, sanitize_for_terminal,
     },
-    smart_extract::{SmartExtractMode, SmartExtractPolicy, plan_smart_extract},
+    smart_extract::{
+        SmartExtractMode, SmartExtractPolicy, move_dir_contents_with_policy, plan_smart_extract,
+    },
     vault::SqlitePasswordVault,
 };
 
 use crate::cli::{BatchExtractArgs, ExtractArgs};
-use crate::helpers::{
-    load_engine, move_dir_contents_with_policy, parse_optional_native_code_page,
-};
+use crate::helpers::{load_engine, parse_optional_native_code_page};
 use crate::vault::{
     ENV_MASTER_PASSWORD, ENV_PASSWORD, resolve_explicit_password, resolve_read_password,
     resolve_secret_input,
@@ -378,25 +378,18 @@ pub(crate) fn cmd_extract(lib_override: Option<&Path>, args: ExtractArgs) -> Res
                         bomb_tracker.as_ref(),
                     )?;
                     let inner_dir = staging.path().join(top_dir);
-                    match fs::symlink_metadata(&inner_dir) {
+                    let source_dir = match fs::symlink_metadata(&inner_dir) {
                         Ok(meta) if is_symlink_or_reparse(&meta) => {
                             return Err(SealBoxError::UnsafePath(inner_dir.display().to_string()));
                         }
-                        Ok(meta) if meta.is_dir() => {
-                            move_dir_contents_with_policy(
-                                &inner_dir,
-                                &plan.effective_output_dir,
-                                conflict_policy,
-                            )?;
-                        }
-                        _ => {
-                            move_dir_contents_with_policy(
-                                staging.path(),
-                                &plan.effective_output_dir,
-                                conflict_policy,
-                            )?;
-                        }
-                    }
+                        Ok(meta) if meta.is_dir() => &inner_dir,
+                        _ => staging.path(),
+                    };
+                    move_dir_contents_with_policy(
+                        source_dir,
+                        &plan.effective_output_dir,
+                        conflict_policy,
+                    )?;
                     staging.close()?;
                     plan.effective_output_dir.clone()
                 }

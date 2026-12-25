@@ -7,7 +7,7 @@ use sealbox_core::{
     Result, SealBoxError,
     archive::{
         ArchiveEntry, ArchiveFormat, CancelToken, CompressOptions, CompressionMethod,
-        UpdateOperation, collect_compress_items,
+        UpdateOperation, collect_compress_items, measure_output_size,
     },
     classifier::partition_for_high_speed,
     engine::{ArchiveEngine, ArchiveSource},
@@ -24,8 +24,7 @@ use sealbox_core::{
 
 use crate::cli::{CompressArgs, ConvertArgs, UpdateArgs};
 use crate::helpers::{
-    load_engine, measure_output_size, parse_compression_method, parse_rename_spec,
-    parse_zip_encryption,
+    load_engine, parse_compression_method, parse_rename_spec, parse_zip_encryption,
 };
 use crate::vault::{read_secret_line_from_reader, resolve_explicit_password};
 

@@ -16,13 +16,13 @@ use sealbox_core::{
     password::SecretPassword,
     recovery::RuleTransform,
     recursive::DEFAULT_MAX_RECURSIVE_DEPTH,
+    smart_extract::move_dir_contents_with_policy,
     task::ShellDialect,
     vault_import::VaultImportFormat,
 };
 
 use crate::cli::{Cli, Commands, OverwriteMode, VaultAction, VaultImportFormatArg};
 use crate::helpers::{
-    infer_hash_algo_from_manifest_path, move_dir_contents, move_dir_contents_with_policy,
     parse_codepage, parse_hash_algorithms, parse_recovery_rules, parse_rename_spec,
     parse_shell_dialect, parse_zip_encryption,
 };
@@ -467,11 +467,11 @@ fn helpers_validate_inputs_and_block_zip_slip() {
         vec![HashAlgorithm::Blake3]
     );
     assert_eq!(
-        infer_hash_algo_from_manifest_path(Path::new("release.b3sum")),
+        HashAlgorithm::from_manifest_path(Path::new("release.b3sum")),
         HashAlgorithm::Blake3
     );
     assert_eq!(
-        infer_hash_algo_from_manifest_path(Path::new("release.md5")),
+        HashAlgorithm::from_manifest_path(Path::new("release.md5")),
         HashAlgorithm::Md5
     );
 
@@ -879,7 +879,8 @@ fn move_dir_contents_rejects_symlinks_and_junctions_without_traversing_outside()
     );
     sandbox.track_link(dst_trap);
 
-    let err = move_dir_contents(&src1, &dst1).expect_err("must reject dst symlink/junction");
+    let err = move_dir_contents_with_policy(&src1, &dst1, ConflictPolicy::Overwrite)
+        .expect_err("must reject dst symlink/junction");
     assert!(
         matches!(err, SealBoxError::UnsafePath(_)),
         "expected UnsafePath, got {err:?}"
@@ -902,7 +903,8 @@ fn move_dir_contents_rejects_symlinks_and_junctions_without_traversing_outside()
     );
     sandbox.track_link(src_trap);
 
-    let err = move_dir_contents(&src2, &dst2).expect_err("must reject src symlink/junction");
+    let err = move_dir_contents_with_policy(&src2, &dst2, ConflictPolicy::Overwrite)
+        .expect_err("must reject src symlink/junction");
     assert!(
         matches!(err, SealBoxError::UnsafePath(_)),
         "expected UnsafePath, got {err:?}"
@@ -920,8 +922,8 @@ fn move_dir_contents_rejects_symlinks_and_junctions_without_traversing_outside()
     );
     sandbox.track_link(dst_root_trap.clone());
 
-    let err =
-        move_dir_contents(&src3, &dst_root_trap).expect_err("must reject symlinked dst_dir");
+    let err = move_dir_contents_with_policy(&src3, &dst_root_trap, ConflictPolicy::Overwrite)
+        .expect_err("must reject symlinked dst_dir");
     assert!(
         matches!(err, SealBoxError::UnsafePath(_)),
         "expected UnsafePath, got {err:?}"

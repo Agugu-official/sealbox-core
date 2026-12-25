@@ -11,15 +11,15 @@ mod tests;
 
 pub use crate::fs_meta::is_symlink_or_reparse;
 
+#[cfg(unix)]
+pub(crate) use fs::enforce_regular_file_mode_0600_if_present;
+pub(crate) use fs::{
+    create_exclusive_temp_sibling, create_file_exclusive, no_follow_options,
+    open_exclusive_new_file_no_follow, open_regular_file_read_nonblock,
+};
 pub use fs::{
     fill_os_random, open_regular_file_read_no_follow, read_regular_file_to_string_bounded,
     reject_if_symlink_or_reparse,
-};
-#[cfg(unix)]
-pub(crate) use fs::{enforce_regular_file_mode_0600_if_present, unix_o_nonblock};
-pub(crate) use fs::{
-    create_exclusive_temp_sibling, open_exclusive_new_file_no_follow,
-    open_regular_file_read_nonblock,
 };
 
 pub use path::{

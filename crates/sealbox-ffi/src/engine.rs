@@ -8,9 +8,8 @@ use sealbox_core::{
     engine::{ArchiveEngine, ArchiveSource},
     password::{PasswordVault, RankingContext, SecretPassword},
     preview::{
-        PreviewKind, PreviewLimits, classify_preview_kind, decode_image_from_bytes,
-        decode_thumbnail_from_bytes, list_image_entry_indices, preview_hex_from_bytes,
-        preview_text_from_bytes,
+        PreviewContent, PreviewLimits, decode_thumbnail_from_bytes, list_image_entry_indices,
+        preview_with_reader,
     },
     prober::{pick_fastest_probe_entry, probe_passwords_parallel},
     sevenzip::{SevenZipEngine, SevenZipSession},
@@ -28,7 +27,7 @@ use crate::{
     },
     types::{
         FfiArchiveSummary, FfiBreadcrumb, FfiCodepage, FfiDecodedImage, FfiDirItem,
-        FfiDirSidebarEntry, FfiExtractOptions, FfiHexPreview, FfiPreviewContent, FfiPreviewLimits,
+        FfiDirSidebarEntry, FfiExtractOptions, FfiPreviewContent, FfiPreviewLimits,
         FfiProbeOutcome, FfiSmartExtractPlan, FfiSmartExtractPolicy, FfiSortColumn, FfiSortOrder,
     },
     vault::FfiPasswordVault,
@@ -59,15 +58,6 @@ pub(crate) fn build_fd_source(fd: i32, display_name: String) -> Result<ArchiveSo
     }
 }
 
-fn extract_extension(path: &str) -> String {
-    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    file_name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
-/// Persistent open archive session keeping heavy entry trees and native handles inside Rust.
 #[derive(uniffi::Object)]
 pub struct FfiArchiveSession {
     session: SevenZipSession,
@@ -227,81 +217,27 @@ impl FfiArchiveSession {
             return Err(FfiError::Cancelled);
         }
         let entry = self.find_entry(entry_index)?;
-        let core_limits: PreviewLimits = limits.into();
-
-        match classify_preview_kind(entry, force_hex) {
-            PreviewKind::ExternalOnly => {
-                let extension = if entry.is_dir {
-                    String::new()
-                } else {
-                    extract_extension(&entry.path)
-                };
-                Ok(FfiPreviewContent::ExternalOnly {
-                    extension,
-                    size: entry.size,
-                })
-            }
-            PreviewKind::Image => {
-                if core_limits.max_image_compressed_bytes == 0 {
-                    return Err(FfiError::LimitExceeded {
-                        message: "max_image_compressed_bytes is 0".to_string(),
-                    });
+        let mut content = preview_with_reader(
+            entry,
+            codepage.into(),
+            force_hex,
+            &limits.into(),
+            None,
+            |max_bytes| {
+                self.session
+                    .extract_entry_to_mem(entry.index, max_bytes, cancel.inner())
+            },
+        )?;
+        // The original mobile API reports "gitignore" for a file named ".gitignore".
+        if let PreviewContent::ExternalOnly { extension, .. } = &mut content {
+            if !entry.is_dir && extension.is_empty() {
+                let name = entry.path.rsplit(['/', '\\']).next().unwrap_or_default();
+                if let Some(("", suffix)) = name.rsplit_once('.') {
+                    *extension = suffix.to_ascii_lowercase();
                 }
-                if entry.size > core_limits.max_image_compressed_bytes {
-                    return Err(FfiError::LimitExceeded {
-                        message: format!(
-                            "image entry size ({} bytes) exceeds limit ({} bytes)",
-                            entry.size, core_limits.max_image_compressed_bytes
-                        ),
-                    });
-                }
-                let bytes = self.session.extract_entry_to_mem(
-                    entry.index,
-                    core_limits.max_image_compressed_bytes,
-                    cancel.inner(),
-                )?;
-                let decoded = decode_image_from_bytes(&bytes, &core_limits)?;
-                Ok(FfiPreviewContent::Image {
-                    image: decoded.into(),
-                })
-            }
-            PreviewKind::Text => {
-                if core_limits.max_text_bytes == 0 {
-                    let text = preview_text_from_bytes(&[], codepage.into(), entry.size > 0);
-                    return Ok(FfiPreviewContent::Text { text: text.into() });
-                }
-                let bytes = self.session.extract_entry_to_mem(
-                    entry.index,
-                    core_limits.max_text_bytes,
-                    cancel.inner(),
-                )?;
-                let cap = usize::try_from(core_limits.max_text_bytes).unwrap_or(usize::MAX);
-                let view = &bytes[..bytes.len().min(cap)];
-                let truncated = bytes.len() > cap || entry.size > view.len() as u64;
-                let text = preview_text_from_bytes(view, codepage.into(), truncated);
-                Ok(FfiPreviewContent::Text { text: text.into() })
-            }
-            PreviewKind::Hex => {
-                if core_limits.max_hex_bytes == 0 {
-                    let hex = FfiHexPreview {
-                        lines: Vec::new(),
-                        total_bytes_previewed: 0,
-                        truncated: entry.size > 0,
-                    };
-                    return Ok(FfiPreviewContent::Hex { hex });
-                }
-                let bytes = self.session.extract_entry_to_mem(
-                    entry.index,
-                    core_limits.max_hex_bytes as u64,
-                    cancel.inner(),
-                )?;
-                let mut hex = preview_hex_from_bytes(&bytes, 0, core_limits.max_hex_bytes);
-                if entry.size > hex.total_bytes_previewed as u64 {
-                    hex.truncated = true;
-                }
-                Ok(FfiPreviewContent::Hex { hex: hex.into() })
             }
         }
+        Ok(content.into())
     }
 
     /// Decodes a bounded thumbnail directly from the open session for gallery scrolling.
@@ -323,24 +259,10 @@ impl FfiArchiveSession {
                 message: "cannot decode thumbnail for directory or symlink entry".to_string(),
             });
         }
-        if core_limits.max_image_compressed_bytes == 0 {
-            return Err(FfiError::LimitExceeded {
-                message: "max_image_compressed_bytes is 0".to_string(),
-            });
-        }
-        if entry.size > core_limits.max_image_compressed_bytes {
-            return Err(FfiError::LimitExceeded {
-                message: format!(
-                    "image entry size ({} bytes) exceeds limit ({} bytes)",
-                    entry.size, core_limits.max_image_compressed_bytes
-                ),
-            });
-        }
-        let bytes = self.session.extract_entry_to_mem(
-            entry.index,
-            core_limits.max_image_compressed_bytes,
-            cancel.inner(),
-        )?;
+        let limit = core_limits.image_read_limit(entry.size)?;
+        let bytes = self
+            .session
+            .extract_entry_to_mem(entry.index, limit, cancel.inner())?;
         let thumb = decode_thumbnail_from_bytes(&bytes, max_width, max_height, &core_limits)?;
         Ok(thumb.into())
     }
