@@ -313,7 +313,7 @@ pub fn is_multi_volume_archive(path: &std::path::Path) -> bool {
     false
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveEntry {
     pub index: u32,
     /// Normalized UTF-8 path using `/` separators.
@@ -376,6 +376,8 @@ pub struct ExtractOptions {
     pub selected_indices: Vec<u32>,
     pub conflict_policy: ConflictPolicy,
     pub preserve_paths: bool,
+    /// Zero selects automatically. Eligible ZIP jobs use up to eight independent
+    /// readers. Set to one to keep extraction serial on seek-sensitive storage.
     pub threads: u32,
     /// Optional hard cumulative uncompressed output byte cap enforced before disk writes.
     #[serde(default)]

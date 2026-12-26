@@ -402,7 +402,7 @@ impl SevenZipEngine {
             return Err(SealBoxError::Cancelled);
         }
 
-        let arc = self.open_raw_ex(source, password, code_page)?;
+        let mut arc = self.open_raw_ex(source, password, code_page)?;
         let c_out = CString::new(options.output_dir.as_str())
             .map_err(|_| SealBoxError::UnsafePath(options.output_dir.clone()))?;
 
@@ -423,12 +423,20 @@ impl SevenZipEngine {
             };
 
             if options.preserve_paths {
-                for collision in crate::security::detect_path_collisions(&checked_entries) {
+                let collisions = crate::security::detect_path_collisions(&checked_entries);
+                for collision in &collisions {
                     if collision.kind == crate::security::PathCollisionKind::FileDirConflict {
                         return Err(SealBoxError::UnsafePath(format!(
                             "file-directory path collision between '{}' and '{}'",
                             collision.first_path, collision.second_path
                         )));
+                    }
+                }
+                if collisions.is_empty() {
+                    if let Some(result) =
+                        arc.try_parallel_zip(&checked_entries, &c_out, options, cancel, on_progress)
+                    {
+                        return result;
                     }
                 }
             }
@@ -440,8 +448,24 @@ impl SevenZipEngine {
             }
         }
 
+        arc.extract(&c_out, options, cancel, on_progress)
+    }
+}
+
+impl RawArchiveHandle {
+    fn extract(
+        &mut self,
+        c_out: &CStr,
+        options: &ExtractOptions,
+        cancel: &CancelToken,
+        on_progress: &(dyn Fn(ProgressEvent) + Send + Sync),
+    ) -> Result<()> {
         let max_output_bytes = options.max_total_uncompressed_bytes.unwrap_or(0);
-        let ctx = ProgressCallbackCtx::new(cancel, on_progress, zero_byte_cap);
+        let ctx = ProgressCallbackCtx::new(
+            cancel,
+            on_progress,
+            options.max_total_uncompressed_bytes == Some(0),
+        );
 
         let (sel_ptr, sel_len) = if options.selected_indices.is_empty() {
             (ptr::null(), 0u32)
@@ -468,7 +492,7 @@ impl SevenZipEngine {
 
         let code = unsafe {
             ffi::sb_archive_extract_ex(
-                arc.0.as_ptr(),
+                self.0.as_ptr(),
                 c_out.as_ptr(),
                 &ffi_opts,
                 Some(on_c_progress),
@@ -482,6 +506,154 @@ impl SevenZipEngine {
         }
         map_status(code, &options.output_dir)
     }
+
+    // None means the caller may still run the ordinary extraction. Once a worker
+    // starts writing, propagate its result without retrying the archive.
+    fn try_parallel_zip(
+        &mut self,
+        entries: &[ArchiveEntry],
+        out: &CStr,
+        options: &ExtractOptions,
+        cancel: &CancelToken,
+        on_progress: &(dyn Fn(ProgressEvent) + Send + Sync),
+    ) -> Option<Result<()>> {
+        use rayon::prelude::*;
+
+        let groups = zip_groups(entries, options)?;
+        let workers = groups.len();
+        let total = groups.iter().map(|(size, _)| size).sum();
+
+        // Finish opening and validating *all* independent readers before any write.
+        let mut peers = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            if cancel.is_cancelled() {
+                return Some(Err(SealBoxError::Cancelled));
+            }
+            let mut ptr = ptr::null_mut();
+            if unsafe { ffi::sb_archive_open_zip_peer(self.0.as_ptr(), &mut ptr) }
+                != ffi::SbStatus::Ok as i32
+            {
+                return None;
+            }
+            let peer = RawArchiveHandle(NonNull::new(ptr)?);
+            if list_entries_from_raw(&peer).ok()? != entries {
+                return None;
+            }
+            peers.push(peer);
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .ok()?;
+        let mut readers = vec![self];
+        readers.extend(peers.iter_mut());
+        let completed = Mutex::new(vec![0u64; workers]);
+        let stop = CancelToken::new();
+        let failure = std::sync::OnceLock::new();
+        pool.install(|| {
+            readers.into_par_iter().zip(groups).enumerate().for_each(
+                |(i, (reader, (size, indices)))| {
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    let part = ExtractOptions {
+                        selected_indices: indices,
+                        threads: 0,
+                        max_total_uncompressed_bytes: Some(size),
+                        ..options.clone()
+                    };
+                    // Serialize progress across readers. The SDK expects one monotonic
+                    // byte count for cancellation, limits and the final job result.
+                    let progress = |mut event: ProgressEvent| {
+                        let mut bytes = completed.lock().unwrap_or_else(|e| e.into_inner());
+                        if !stop.is_cancelled() && !cancel.is_cancelled() {
+                            bytes[i] = bytes[i].max(event.completed_bytes);
+                            event.completed_bytes = bytes.iter().sum();
+                            event.total_bytes = total;
+                            on_progress(event);
+                        }
+                        if cancel.is_cancelled() {
+                            stop.cancel();
+                        }
+                    };
+                    if let Err(e) = reader.extract(out, &part, &stop, &progress) {
+                        let _ = failure.set(e);
+                        stop.cancel();
+                    }
+                },
+            );
+        });
+        Some(failure.into_inner().map_or(Ok(()), Err))
+    }
+}
+
+// Only a whole, collision-free archive into an empty directory is order-independent.
+// Cap both simultaneous decoders and copies of the ZIP central directory.
+fn zip_groups(entries: &[ArchiveEntry], options: &ExtractOptions) -> Option<Vec<(u64, Vec<u32>)>> {
+    if options.threads == 1
+        || !options.selected_indices.is_empty()
+        || options.filter_junk
+        || !(2..=8192).contains(&entries.len())
+    {
+        return None;
+    }
+    // Budget a reader per 4 MiB or 32 short files (open/close cost). A single
+    // large member is indivisible and can justify at most one reader.
+    const PER_WORKER: u64 = 4 * 1024 * 1024;
+    let work: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.size > 0)
+        .map(|e| e.size.clamp(PER_WORKER / 32, PER_WORKER))
+        .sum();
+    if work < 2 * PER_WORKER {
+        return None;
+    }
+    let threads = if options.threads == 0 {
+        std::thread::available_parallelism().ok()?.get()
+    } else {
+        options.threads as usize
+    };
+    let workers = threads.min((work / PER_WORKER) as usize).min(8);
+    let total = entries
+        .iter()
+        .try_fold(0u64, |sum, e| sum.checked_add(e.size))?;
+    if workers < 2
+        || options
+            .max_total_uncompressed_bytes
+            .is_some_and(|cap| cap < total)
+        || entries.iter().any(|e| {
+            e.is_symlink
+                || e.is_encrypted
+                || (cfg!(windows) && e.path.contains('~')) // possible 8.3 alias
+                || (e.is_dir && e.size != 0)
+                || crate::security::sanitize_archive_path(&e.path).is_err()
+        })
+    {
+        return None;
+    }
+    match std::fs::read_dir(&options.output_dir) {
+        Ok(mut dir) => {
+            if dir.next().is_some() {
+                return None;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return None,
+    }
+
+    // Greedily balance large files. Each native pre-write limit is positive and
+    // their sum never exceeds the original cap, even with dishonest headers.
+    let mut groups = vec![(0u64, Vec::new()); workers];
+    let mut files: Vec<_> = entries.iter().collect();
+    files.sort_unstable_by_key(|e| std::cmp::Reverse(e.size));
+    for entry in files {
+        let (size, indices) = groups.iter_mut().min_by_key(|(size, _)| *size)?;
+        *size += entry.size;
+        indices.push(entry.index);
+    }
+
+    Some(groups)
 }
 
 impl ArchiveEngine for SevenZipEngine {

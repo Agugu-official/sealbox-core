@@ -149,6 +149,11 @@ int sb_archive_open_fd(
     SbArchive** out_archive
 );
 
+/* Independent reader for a plain, single-volume Store/Deflate ZIP opened by path.
+ * The caller must verify the same entries before assigning disjoint extraction sets.
+ * On failure use the original reader serially. Close each reader with sb_archive_close. */
+int sb_archive_open_zip_peer(SbArchive* archive, SbArchive** out_peer);
+
 void sb_archive_close(SbArchive* archive);
 
 int sb_archive_get_summary(

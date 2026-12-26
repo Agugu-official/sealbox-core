@@ -954,6 +954,85 @@ mod native_jobs {
         Some(SevenZipEngine::load(&dll).expect("load SDK test engine"))
     }
 
+    #[test]
+    fn parallel_zip_reports_one_total_and_cancels_the_whole_job() {
+        use sealbox_core::archive::{CompressionMethod, collect_compress_items};
+
+        let Some(engine) = native_engine() else {
+            return;
+        };
+        let sandbox = TestSandbox::new("parallel-zip");
+        let dir = sandbox.path();
+        let input = dir.join("data");
+        fs::create_dir(&input).unwrap();
+        let files = [("a", 4 * 1024 * 1024), ("b", 5 * 1024 * 1024), ("note", 31)];
+        for (name, len) in files {
+            fs::write(input.join(name), vec![name.as_bytes()[0]; len]).unwrap();
+        }
+        let total = files.iter().map(|(_, size)| *size as u64).sum::<u64>();
+        let archive_path = dir.join("test.zip");
+        let cancel = CancelToken::new();
+        engine
+            .compress(
+                &archive_path,
+                &collect_compress_items(&[input]).unwrap(),
+                &CompressOptions {
+                    format: ArchiveFormat::Zip,
+                    method: CompressionMethod::Deflate,
+                    ..Default::default()
+                },
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+
+        let mut request = ExtractRequest {
+            archive_path,
+            output_dir: dir.join("out"),
+            password: None,
+            keyfile_path: None,
+            selected_indices: Vec::new(),
+            smart_extract: false,
+            strip_single_redundant_dir: false,
+            conflict_policy: ConflictPolicy::Overwrite,
+            preserve_paths: true,
+            threads: 2,
+            max_total_uncompressed_bytes: Some(total),
+        };
+        // Check that we actually left the serial caller without relying on CPU
+        // count, timing or both worker threads being scheduled simultaneously.
+        let caller = std::thread::current().id();
+        let events = std::sync::Mutex::new(Vec::new());
+        let result = extract_impl(&engine, None, request.clone(), &cancel, &|e| {
+            events.lock().unwrap().push((
+                std::thread::current().id(),
+                e.completed_bytes,
+                e.total_bytes,
+            ));
+        })
+        .unwrap();
+        assert_eq!(result.extracted_bytes, total);
+        let events = events.into_inner().unwrap();
+        assert!(events.iter().any(|e| e.0 != caller));
+        assert!(events.iter().all(|e| e.2 == total));
+        assert!(events.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert_eq!(events.last().unwrap().1, total);
+        for (name, len) in files {
+            assert_eq!(
+                fs::read(request.output_dir.join("data").join(name)).unwrap(),
+                vec![name.as_bytes()[0]; len]
+            );
+        }
+
+        request.output_dir = dir.join("cancelled");
+        let result = extract_impl(&engine, None, request, &cancel, &|e| {
+            if e.completed_bytes > 0 {
+                cancel.cancel();
+            }
+        });
+        assert!(matches!(result, Err(SealBoxError::Cancelled)));
+    }
+
     fn pack(engine: &SevenZipEngine, output_path: &Path, inputs: Vec<PathBuf>) -> CompressResult {
         let request = CompressRequest {
             output_path: output_path.to_owned(),

@@ -1730,6 +1730,7 @@ fn e2e_legacy_zip_code_page_gbk_and_shift_jis() {
             &sjis_open,
             &ExtractOptions {
                 output_dir: out_sjis.to_string_lossy().into_owned(),
+                threads: 2, // mt must not reset the explicit ZIP code page
                 ..ExtractOptions::default()
             },
             &cancel,

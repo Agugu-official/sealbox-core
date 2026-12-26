@@ -226,13 +226,16 @@ namespace kpid {
     constexpr PROPID kEncrypted = 15;
     constexpr PROPID kCRC = 19;
     constexpr PROPID kIsAnti = 21;
+    constexpr PROPID kMethod = 22;
     constexpr PROPID kComment = 28;
     constexpr PROPID kIsVolume = 35;
     constexpr PROPID kNumVolumes = 39;
+    constexpr PROPID kPhySize = 44;
     constexpr PROPID kPosixAttrib = 53;
     constexpr PROPID kSymLink = 54;
     constexpr PROPID kError = 55;
     constexpr PROPID kErrorFlags = 71;
+    constexpr PROPID kWarningFlags = 72;
     constexpr PROPID kTotalPhySize = 79;
     constexpr PROPID kHardLink = 90;
     constexpr PROPID kReadOnly = 93;

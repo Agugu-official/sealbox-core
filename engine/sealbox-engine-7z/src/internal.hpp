@@ -273,6 +273,7 @@ public:
     static ComPtr<FileInStream> open_path(const std::string& utf8_path, int& out_status);
     static ComPtr<FileInStream> from_dup_fd(int raw_fd, int& out_status);
 #endif
+    ComPtr<FileInStream> reopen(const std::string& path) const;
 
     STDMETHODIMP QueryInterface(REFIID iid, void** outObject) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -700,10 +701,12 @@ struct SbArchive {
     sb7z::ComPtr<sb7z::IInStream> outer_stream;
     sb7z::ComPtr<sb7z::IInArchive> outer_archive;
     sb7z::ComPtr<sb7z::IInStream> stream;
+    sb7z::internal::FileInStream* path_stream = nullptr; // borrowed from stream for direct path opens
     sb7z::ComPtr<sb7z::IInArchive> archive;
     std::string format_name;
     std::string display_name;
     std::string origin_security_tag;
+    uint32_t zip_code_page = 0;
     sb7z::internal::SecureWString password_wide;
     bool has_password = false;
     bool has_encrypted_headers = false;

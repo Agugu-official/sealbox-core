@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -121,6 +122,29 @@ std::vector<size_t> build_candidate_formats(
     return candidates;
 }
 
+// ZIP resets its properties on every SetProperties call. Reapply the code page
+// together with mt so the names checked before extraction are the names on disk.
+void set_read_properties(IInArchive* arc, uint32_t threads, uint32_t code_page) {
+    if (!threads && !code_page) return;
+    ComPtr<ISetProperties> props;
+    if (arc->QueryInterface(kIidISetProperties, reinterpret_cast<void**>(props.put())) != S_OK
+        || !props) return;
+
+    const wchar_t* names[2];
+    PROPVARIANT values[2]{};
+    values[0].vt = values[1].vt = VT_UI4;
+    uint32_t count = 0;
+    if (threads) {
+        names[count] = L"mt";
+        values[count++].ulVal = threads;
+    }
+    if (code_page) {
+        names[count] = L"cp";
+        values[count++].ulVal = code_page;
+    }
+    (void)props->SetProperties(names, values, count);
+}
+
 int open_archive_from_stream(
     SbEngine* engine,
     ComPtr<IInStream> stream,
@@ -168,17 +192,7 @@ int open_archive_from_stream(
             continue;
         }
 
-        if (code_page != 0) {
-            ComPtr<ISetProperties> set_props;
-            if (arc->QueryInterface(kIidISetProperties, reinterpret_cast<void**>(set_props.put())) == S_OK && set_props) {
-                const wchar_t* prop_name = L"cp";
-                PROPVARIANT val{};
-                val.vt = VT_UI4;
-                val.ulVal = code_page;
-                // Ignore errors cleanly for handlers that do not accept "cp" (e.g. 7z, tar, Split).
-                (void)set_props->SetProperties(&prop_name, &val, 1);
-            }
-        }
+        set_read_properties(arc.get(), 0, code_page);
 
         ComPtr<OpenCallback> open_cb(new OpenCallback(wide_pwd, has_pwd, archive_fs_path));
         const uint64_t max_check = 1ULL << 23; // 8 MiB SFX scan budget (matches upstream kMaxCheckStartPosition)
@@ -276,6 +290,7 @@ int open_archive_from_stream(
             result->stream = std::move(stream);
             result->archive = std::move(arc);
             result->format_name = fmt.name;
+            if (code_page && to_lower_ascii(fmt.name) == "zip") result->zip_code_page = code_page;
             result->display_name = display_name;
             result->password_wide = wide_pwd;
             result->has_password = has_pwd;
@@ -559,6 +574,7 @@ int sb_archive_open_path_ex(
 #elif defined(__APPLE__)
         std::string origin_tag = read_macos_quarantine_tag_fd(stream->native_fd());
 #endif
+        auto* path_stream = stream.get();
         ComPtr<IInStream> in_stream(stream.detach());
         std::string missing_vol;
         int res = open_archive_from_stream(
@@ -575,11 +591,14 @@ int sb_archive_open_path_ex(
         if (res == SB_MISSING_VOLUME && !missing_vol.empty()) {
             write_missing_volume_buf(options, missing_vol);
         }
-#if defined(_WIN32) || defined(__APPLE__)
         if (res == SB_OK && *out_archive) {
+            if (!(*out_archive)->outer_stream) {
+                (*out_archive)->path_stream = path_stream;
+            }
+#if defined(_WIN32) || defined(__APPLE__)
             (*out_archive)->origin_security_tag = std::move(origin_tag);
-        }
 #endif
+        }
         return res;
     });
 }
@@ -666,6 +685,55 @@ int sb_archive_open_fd(
     opts.missing_volume_buf = nullptr;
     opts.missing_volume_buf_len = 0;
     return sb_archive_open_fd_ex(engine, fd, display_name_utf8, &opts, out_archive);
+}
+
+int sb_archive_open_zip_peer(SbArchive* archive, SbArchive** out_peer) {
+    return catch_ffi_exceptions([&]() -> int {
+        if (!archive || !out_peer) return SB_INVALID_ARG;
+        *out_peer = nullptr;
+        if (!archive->path_stream || archive->has_password || archive->has_encrypted_headers
+            || to_lower_ascii(archive->format_name) != "zip") return SB_UNSUPPORTED_FORMAT;
+
+        auto* zip = archive->archive.get();
+        PropVariantGuard volume, warnings, physical;
+        uint32_t count = 0;
+        if (zip->GetArchiveProperty(kpid::kIsVolume, &volume.prop) != S_OK
+            || prop_to_bool(volume.prop) || get_archive_error_flags(zip) != 0
+            || zip->GetArchiveProperty(kpid::kWarningFlags, &warnings.prop) != S_OK
+            || prop_to_u64(warnings.prop) != 0
+            || zip->GetArchiveProperty(kpid::kPhySize, &physical.prop) != S_OK
+            || zip->GetNumberOfItems(&count) != S_OK) return SB_UNSUPPORTED_FORMAT;
+
+        // A reader loads its own central directory. Avoid multiplying large names,
+        // comments and extra fields even when there are only a few entries.
+        uint64_t overhead = prop_to_u64(physical.prop);
+        for (uint32_t i = 0; i < count; ++i) {
+            PropVariantGuard method, packed;
+            if (zip->GetProperty(i, kpid::kPackSize, &packed.prop) != S_OK) return SB_UNSUPPORTED_FORMAT;
+            const uint64_t size = prop_to_u64(packed.prop);
+            if (size > overhead) return SB_UNSUPPORTED_FORMAT;
+            overhead -= size;
+            if (zip->GetProperty(i, kpid::kMethod, &method.prop) != S_OK
+                || method.prop.vt != VT_BSTR || !method.prop.bstrVal) return SB_UNSUPPORTED_FORMAT;
+            const std::wstring_view name(method.prop.bstrVal);
+            if (name != L"Store" && name != L"Deflate" && name != L"Deflate:Maximum"
+                && name != L"Deflate:Fast" && name != L"Deflate:Fastest") return SB_UNSUPPORTED_FORMAT;
+        }
+
+        if (overhead == 0 || overhead > 1024 * 1024) return SB_UNSUPPORTED_FORMAT;
+        auto stream = archive->path_stream->reopen(archive->display_name);
+        if (!stream) return SB_IO_ERROR;
+        SbArchive* raw = nullptr;
+        const int status = open_archive_from_stream(
+            archive->engine, ComPtr<IInStream>(stream.detach()), archive->display_name, {},
+            nullptr, archive->zip_code_page, &raw, /*allow_split_unwrap=*/false);
+        if (status != SB_OK) return status;
+        std::unique_ptr<SbArchive> peer(raw);
+        if (peer->format_name != archive->format_name) return SB_UNSUPPORTED_FORMAT;
+        peer->origin_security_tag = archive->origin_security_tag;
+        *out_peer = peer.release();
+        return SB_OK;
+    });
 }
 
 void sb_archive_close(SbArchive* archive) {
@@ -964,16 +1032,7 @@ int sb_archive_test_archive(
             return SB_INVALID_ARG;
         }
 
-        if (threads > 0) {
-            ComPtr<ISetProperties> set_props;
-            if (archive->archive->QueryInterface(kIidISetProperties, reinterpret_cast<void**>(set_props.put())) == S_OK && set_props) {
-                const wchar_t* prop_name = L"mt";
-                PROPVARIANT val{};
-                val.vt = VT_UI4;
-                val.ulVal = threads;
-                set_props->SetProperties(&prop_name, &val, 1);
-            }
-        }
+        if (threads) set_read_properties(archive->archive.get(), threads, archive->zip_code_page);
 
         ComPtr<ExtractCallback> cb(new ExtractCallback(
             archive->archive.get(),
@@ -1166,16 +1225,7 @@ int sb_archive_extract_ex(
             }
         }
 
-        if (threads > 0) {
-            ComPtr<ISetProperties> set_props;
-            if (archive->archive->QueryInterface(kIidISetProperties, reinterpret_cast<void**>(set_props.put())) == S_OK && set_props) {
-                const wchar_t* prop_name = L"mt";
-                PROPVARIANT val{};
-                val.vt = VT_UI4;
-                val.ulVal = threads;
-                set_props->SetProperties(&prop_name, &val, 1);
-            }
-        }
+        if (threads) set_read_properties(archive->archive.get(), threads, archive->zip_code_page);
 
         std::filesystem::path out_dir = std::filesystem::u8path(output_dir_utf8);
         std::error_code ec;

@@ -182,6 +182,25 @@ ComPtr<FileInStream> FileInStream::from_dup_fd(int raw_fd, int& out_status) {
 }
 #endif
 
+// A duplicate handle/fd would share the seek position with the original reader.
+ComPtr<FileInStream> FileInStream::reopen(const std::string& path) const {
+#ifdef _WIN32
+    (void)path;
+    ComPtr<FileInStream> peer(new FileInStream(INVALID_HANDLE_VALUE));
+    peer->handle_ = ::ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ, 0);
+    if (peer->handle_ == INVALID_HANDLE_VALUE) return {};
+#else
+    int status = SB_OK;
+    auto peer = open_path(path, status);
+    struct stat original{}, reopened{};
+    if (!peer || ::fstat(fd_, &original) != 0 || ::fstat(peer->fd_, &reopened) != 0
+        || original.st_dev != reopened.st_dev || original.st_ino != reopened.st_ino) {
+        return {};
+    }
+#endif
+    return peer;
+}
+
 STDMETHODIMP FileInStream::QueryInterface(REFIID iid, void** outObject) {
     if (!outObject) return E_FAIL;
     if (IsEqualGUID(iid, kIidIUnknown) || IsEqualGUID(iid, kIidISequentialInStream) || IsEqualGUID(iid, kIidIInStream)) {
