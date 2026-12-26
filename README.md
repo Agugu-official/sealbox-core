@@ -43,7 +43,7 @@ Windows 用 `target/release/sealbox.exe --sevenzip-lib build/native/win-x64/7z.d
 
 ```toml
 [dependencies]
-sealbox-sdk = { git = "https://github.com/Agugu-official/sealbox-core.git", tag = "v0.1.0" }
+sealbox-sdk = { git = "https://github.com/Agugu-official/sealbox-core.git", tag = "v0.1.1" }
 
 [features]
 foss = ["sealbox-sdk/foss"]

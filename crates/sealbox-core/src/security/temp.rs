@@ -1,8 +1,8 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::fs_meta::is_symlink_or_reparse;
@@ -12,7 +12,7 @@ use crate::{Result, SealBoxError};
 use super::fs::current_euid;
 use super::fs::{
     create_dir_exclusive, create_file_exclusive, fill_os_random, shred_and_remove_dir,
-    shred_and_remove_file, try_remove_empty_dir,
+    shred_and_remove_file,
 };
 
 /// Directory name prefix used for per-process SealBox staging directories.
@@ -101,42 +101,50 @@ fn verify_secure_temp_dir(pid_dir: &Path) -> Result<()> {
 }
 
 pub(super) fn ensure_process_temp_dir(base_dir: &Path, pid_dir: &Path) -> Result<()> {
-    for attempt in 0..8 {
-        if !base_dir.exists() {
-            fs::create_dir_all(base_dir)?;
-        }
-
-        let create_res = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                fs::DirBuilder::new().mode(0o700).create(pid_dir)
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir(pid_dir)
-            }
-        };
-
-        match create_res {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(SealBoxError::Io(e)),
-        }
-
-        match verify_secure_temp_dir(pid_dir) {
-            Ok(()) => return Ok(()),
-            // A concurrent SecureTempDir drop may remove an empty pid_dir between create and verify.
-            Err(SealBoxError::Io(e)) if e.kind() == ErrorKind::NotFound && attempt + 1 < 8 => {
-                continue;
-            }
-            Err(e) => return Err(e),
-        }
+    if !base_dir.exists() {
+        fs::create_dir_all(base_dir)?;
     }
-
-    unreachable!("loop always returns on the final attempt")
+    match create_dir_exclusive(pid_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(SealBoxError::Io(e)),
+    }
+    verify_secure_temp_dir(pid_dir)
 }
 
+// On Windows an empty directory pending deletion may report AccessDenied, not NotFound.
+// Keep parent removal out of the create/verify/allocate window. Shredding stays concurrent.
+static TEMP_PARENT: Mutex<()> = Mutex::new(());
+
+fn allocate_temp(
+    base_dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    create: fn(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let pid_dir = process_temp_base_dir(base_dir);
+    let _guard = TEMP_PARENT.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_process_temp_dir(base_dir, &pid_dir)?;
+    for _ in 0..64 {
+        let candidate = pid_dir.join(next_unique_name(prefix, suffix));
+        match create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(SealBoxError::Io(e)),
+        }
+    }
+    Err(SealBoxError::Io(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "failed to allocate unique secure temporary path",
+    )))
+}
+
+fn remove_empty_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _guard = TEMP_PARENT.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = fs::remove_dir(parent);
+    }
+}
 
 /// RAII temporary file created inside a dedicated `sealbox-tmp-<pid>` directory.
 ///
@@ -145,7 +153,6 @@ pub(super) fn ensure_process_temp_dir(base_dir: &Path, pid_dir: &Path) -> Result
 #[derive(Debug)]
 pub struct SecureTempFile {
     path: PathBuf,
-    pid_dir: PathBuf,
     max_shred_bytes: Option<u64>,
     cleaned: bool,
 }
@@ -170,35 +177,15 @@ impl SecureTempFile {
 
     /// Creates a new uniquely named `SecureTempFile` with a custom filename prefix under `<base_dir>/sealbox-tmp-<pid>-<nonce>/`.
     pub fn new_in_with_prefix(base_dir: &Path, prefix: &str) -> Result<Self> {
-        let pid_dir = process_temp_base_dir(base_dir);
-        let safe_prefix = sanitize_temp_prefix(prefix, "file");
-        ensure_process_temp_dir(base_dir, &pid_dir)?;
-
-        for _ in 0..64 {
-            let candidate = pid_dir.join(next_unique_name(&safe_prefix, ".tmp"));
-            match create_file_exclusive(&candidate) {
-                Ok(_file) => {
-                    return Ok(Self {
-                        path: candidate,
-                        pid_dir,
-                        max_shred_bytes: Some(DEFAULT_SHRED_CAP_BYTES),
-                        cleaned: false,
-                    });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    // Concurrent drop may have removed an empty pid_dir between ensure and open.
-                    ensure_process_temp_dir(base_dir, &pid_dir)?;
-                    continue;
-                }
-                Err(e) => return Err(SealBoxError::Io(e)),
-            }
-        }
-
-        Err(SealBoxError::Io(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            "failed to allocate unique secure temporary file",
-        )))
+        let prefix = sanitize_temp_prefix(prefix, "file");
+        let path = allocate_temp(base_dir, &prefix, ".tmp", |p| {
+            create_file_exclusive(p).map(drop)
+        })?;
+        Ok(Self {
+            path,
+            max_shred_bytes: Some(DEFAULT_SHRED_CAP_BYTES),
+            cleaned: false,
+        })
     }
 
     /// Configures the zero-overwrite cap (`None` overwrites the entire file regardless of size).
@@ -215,7 +202,7 @@ impl SecureTempFile {
     pub fn close(mut self) -> Result<()> {
         self.cleaned = true;
         let res = shred_and_remove_file(&self.path, self.max_shred_bytes);
-        try_remove_empty_dir(&self.pid_dir);
+        remove_empty_parent(&self.path);
         res
     }
 }
@@ -225,7 +212,7 @@ impl Drop for SecureTempFile {
         if !self.cleaned {
             self.cleaned = true;
             let _ = shred_and_remove_file(&self.path, self.max_shred_bytes);
-            try_remove_empty_dir(&self.pid_dir);
+            remove_empty_parent(&self.path);
         }
     }
 }
@@ -237,7 +224,6 @@ impl Drop for SecureTempFile {
 #[derive(Debug)]
 pub struct SecureTempDir {
     path: PathBuf,
-    pid_dir: PathBuf,
     max_shred_bytes: Option<u64>,
     cleaned: bool,
 }
@@ -262,34 +248,13 @@ impl SecureTempDir {
 
     /// Creates a new uniquely named `SecureTempDir` with a custom directory prefix under `<base_dir>/sealbox-tmp-<pid>-<nonce>/`.
     pub fn new_in_with_prefix(base_dir: &Path, prefix: &str) -> Result<Self> {
-        let pid_dir = process_temp_base_dir(base_dir);
-        let safe_prefix = sanitize_temp_prefix(prefix, "dir");
-        ensure_process_temp_dir(base_dir, &pid_dir)?;
-
-        for _ in 0..64 {
-            let candidate = pid_dir.join(next_unique_name(&safe_prefix, ""));
-            match create_dir_exclusive(&candidate) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path: candidate,
-                        pid_dir,
-                        max_shred_bytes: Some(DEFAULT_SHRED_CAP_BYTES),
-                        cleaned: false,
-                    });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    ensure_process_temp_dir(base_dir, &pid_dir)?;
-                    continue;
-                }
-                Err(e) => return Err(SealBoxError::Io(e)),
-            }
-        }
-
-        Err(SealBoxError::Io(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            "failed to allocate unique secure temporary directory",
-        )))
+        let prefix = sanitize_temp_prefix(prefix, "dir");
+        let path = allocate_temp(base_dir, &prefix, "", create_dir_exclusive)?;
+        Ok(Self {
+            path,
+            max_shred_bytes: Some(DEFAULT_SHRED_CAP_BYTES),
+            cleaned: false,
+        })
     }
 
     /// Configures the per-file zero-overwrite cap (`None` overwrites every file in full).
@@ -306,7 +271,7 @@ impl SecureTempDir {
     pub fn close(mut self) -> Result<()> {
         self.cleaned = true;
         let res = shred_and_remove_dir(&self.path, self.max_shred_bytes);
-        try_remove_empty_dir(&self.pid_dir);
+        remove_empty_parent(&self.path);
         res
     }
 }
@@ -316,7 +281,7 @@ impl Drop for SecureTempDir {
         if !self.cleaned {
             self.cleaned = true;
             let _ = shred_and_remove_dir(&self.path, self.max_shred_bytes);
-            try_remove_empty_dir(&self.pid_dir);
+            remove_empty_parent(&self.path);
         }
     }
 }

@@ -161,25 +161,32 @@ impl VirtualTree {
         &items[offset..end]
     }
 
-    // Keep the normalized name for sorting without allocating a result list for counts.
+    // Reuse the folded key when sorting. Counts consume this iterator without collecting it.
     fn matching_nodes<'a>(
         &'a self,
         dir_path: &str,
         needle: &str,
         global: bool,
-    ) -> impl Iterator<Item = (&'a TreeNode, String)> {
+    ) -> impl Iterator<Item = (usize, &'a TreeNode, Cow<'a, str>)> {
         let dirs = if global {
             self.dirs.range::<str, _>(..)
         } else {
             let key = dir_path.trim_matches('/');
             self.dirs.range::<str, _>((Included(key), Included(key)))
         };
-        dirs.flat_map(|(_, children)| children)
-            .filter_map(move |node| {
-                let name = node.name.to_lowercase();
-                (name.contains(needle)
-                    || (global && node.full_path.to_lowercase().contains(needle)))
-                .then_some((node, name))
+        dirs.flat_map(|(_, children)| children.iter().enumerate())
+            .filter_map(move |(index, node)| {
+                let text = if global { &node.full_path } else { &node.name };
+                let folded = text.to_lowercase();
+                if !folded.contains(needle) {
+                    return None;
+                }
+                let key = if folded == *text {
+                    Cow::Borrowed(text.as_str())
+                } else {
+                    Cow::Owned(folded)
+                };
+                Some((index, node, key))
             })
     }
 
@@ -208,17 +215,36 @@ impl VirtualTree {
         sort_order: SortOrder,
         global_search: bool,
     ) -> Vec<&TreeNode> {
-        let needle = query.trim().to_lowercase();
-        let is_global_active = global_search && !needle.is_empty();
-
-        if needle.is_empty() && sort_col == SortColumn::Name && sort_order == SortOrder::Asc {
+        if query.trim().is_empty() && sort_col == SortColumn::Name && sort_order == SortOrder::Asc {
             return self.list_dir_page(dir_path, 0, usize::MAX).iter().collect();
         }
+        self.list_dir_filtered_indexed(dir_path, query, sort_col, sort_order, global_search)
+            .map(|(_, node)| node)
+            .collect()
+    }
+
+    /// Same order as [`Self::list_dir_filtered_sorted`], with each node's original offset
+    /// in its parent's [`Self::list_dir_page`]. This is not the archive entry index.
+    pub fn list_dir_filtered_indexed(
+        &self,
+        dir_path: &str,
+        query: &str,
+        sort_col: SortColumn,
+        sort_order: SortOrder,
+        global_search: bool,
+    ) -> impl ExactSizeIterator<Item = (usize, &TreeNode)> {
+        let needle = query.trim().to_lowercase();
+        let is_global_active = global_search && !needle.is_empty();
         let mut matched: Vec<_> = self
             .matching_nodes(dir_path, &needle, is_global_active)
+            .map(|(index, node, key)| {
+                let name_start = key.rfind('/').map_or(0, |i| i + 1);
+                (index, node, key, name_start)
+            })
             .collect();
 
-        matched.sort_by(|(a, a_lower), (b, b_lower)| {
+        matched.sort_unstable_by(|(_, a, a_key, a_start), (_, b, b_key, b_start)| {
+            let (a_lower, b_lower) = (&a_key[*a_start..], &b_key[*b_start..]);
             let group_ord = if is_global_active {
                 Ordering::Equal
             } else {
@@ -243,12 +269,12 @@ impl VirtualTree {
                 ordered
                     .then_with(|| a_lower.cmp(b_lower))
                     .then_with(|| a.name.cmp(&b.name))
-                    .then_with(|| a.full_path.to_lowercase().cmp(&b.full_path.to_lowercase()))
+                    .then_with(|| a_key.cmp(b_key))
                     .then_with(|| a.full_path.cmp(&b.full_path))
             })
         });
 
-        matched.into_iter().map(|(node, _)| node).collect()
+        matched.into_iter().map(|(i, node, _, _)| (i, node))
     }
 
     /// Returns a pre-order directory outline suitable for rendering a collapsible folder sidebar.
@@ -624,9 +650,16 @@ mod tests {
         // Global search matches across entire archive by name OR full_path, and sorts without
         // forcing directories ahead of larger matching files.
         let global_by_size: Vec<&str> = tree
-            .list_dir_filtered_sorted("assets", "REPORT", SortColumn::Size, SortOrder::Desc, true)
-            .into_iter()
-            .map(|n| n.full_path.as_str())
+            .list_dir_filtered_indexed("assets", "REPORT", SortColumn::Size, SortOrder::Desc, true)
+            .map(|(offset, node)| {
+                let path = node.full_path.as_str();
+                let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                assert_eq!(
+                    tree.list_dir_page(parent, offset, 1),
+                    std::slice::from_ref(node)
+                );
+                path
+            })
             .collect();
         assert_eq!(
             global_by_size,

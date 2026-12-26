@@ -911,14 +911,14 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sealbox-7z-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cmake",
 ]
 
 [[package]]
 name = "sealbox-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "sealbox-core",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "sealbox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "sealbox-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sealbox-core",
  "uniffi",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "sealbox-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "sealbox-core",

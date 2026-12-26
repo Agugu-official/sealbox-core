@@ -801,7 +801,3 @@ pub(super) fn shred_and_remove_dir(dir: &Path, max_shred_bytes: Option<u64>) -> 
         None => Ok(()),
     }
 }
-
-pub(super) fn try_remove_empty_dir(dir: &Path) {
-    let _ = fs::remove_dir(dir);
-}
