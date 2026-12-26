@@ -154,6 +154,12 @@ int sb_archive_open_fd(
  * On failure use the original reader serially. Close each reader with sb_archive_close. */
 int sb_archive_open_zip_peer(SbArchive* archive, SbArchive** out_peer);
 
+/* As above, also accepting independent LZMA2 members in non-solid 7z.
+ * Supply the total reader count (including the original) in reader_limit.
+ * The first successful call may lower it to bound dictionary memory.
+ * Run one decoder thread per reader. NULL retains ZIP-only behavior. */
+int sb_archive_open_read_peer(SbArchive* archive, SbArchive** out_peer, uint32_t* reader_limit);
+
 void sb_archive_close(SbArchive* archive);
 
 int sb_archive_get_summary(

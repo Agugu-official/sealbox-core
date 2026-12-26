@@ -956,12 +956,31 @@ mod native_jobs {
 
     #[test]
     fn parallel_zip_reports_one_total_and_cancels_the_whole_job() {
-        use sealbox_core::archive::{CompressionMethod, collect_compress_items};
+        check_parallel_extract(CompressOptions {
+            format: ArchiveFormat::Zip,
+            method: sealbox_core::archive::CompressionMethod::Deflate,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn non_solid_lzma2_extracts_independent_members_in_parallel() {
+        check_parallel_extract(CompressOptions {
+            format: ArchiveFormat::SevenZip,
+            method: sealbox_core::archive::CompressionMethod::Lzma2,
+            solid: false,
+            dict_size_bytes: Some(4 * 1024 * 1024),
+            ..Default::default()
+        });
+    }
+
+    fn check_parallel_extract(options: CompressOptions) {
+        use sealbox_core::archive::collect_compress_items;
 
         let Some(engine) = native_engine() else {
             return;
         };
-        let sandbox = TestSandbox::new("parallel-zip");
+        let sandbox = TestSandbox::new("parallel-extract");
         let dir = sandbox.path();
         let input = dir.join("data");
         fs::create_dir(&input).unwrap();
@@ -970,17 +989,15 @@ mod native_jobs {
             fs::write(input.join(name), vec![name.as_bytes()[0]; len]).unwrap();
         }
         let total = files.iter().map(|(_, size)| *size as u64).sum::<u64>();
-        let archive_path = dir.join("test.zip");
+        let archive_path = dir
+            .join("test")
+            .with_extension(options.format.to_7z_name().unwrap());
         let cancel = CancelToken::new();
         engine
             .compress(
                 &archive_path,
                 &collect_compress_items(&[input]).unwrap(),
-                &CompressOptions {
-                    format: ArchiveFormat::Zip,
-                    method: CompressionMethod::Deflate,
-                    ..Default::default()
-                },
+                &options,
                 &cancel,
                 &|_| {},
             )

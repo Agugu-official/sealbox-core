@@ -229,8 +229,11 @@ namespace kpid {
     constexpr PROPID kMethod = 22;
     constexpr PROPID kComment = 28;
     constexpr PROPID kIsVolume = 35;
+    constexpr PROPID kOffset = 36;
+    constexpr PROPID kNumBlocks = 38;
     constexpr PROPID kNumVolumes = 39;
     constexpr PROPID kPhySize = 44;
+    constexpr PROPID kHeadersSize = 45;
     constexpr PROPID kPosixAttrib = 53;
     constexpr PROPID kSymLink = 54;
     constexpr PROPID kError = 55;

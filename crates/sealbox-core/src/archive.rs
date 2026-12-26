@@ -376,8 +376,8 @@ pub struct ExtractOptions {
     pub selected_indices: Vec<u32>,
     pub conflict_policy: ConflictPolicy,
     pub preserve_paths: bool,
-    /// Zero selects automatically. Eligible ZIP jobs use up to eight independent
-    /// readers. Set to one to keep extraction serial on seek-sensitive storage.
+    /// Zero selects automatically. Eligible ZIP and non-solid 7z jobs use up
+    /// to eight independent readers. Set to one for seek-sensitive storage.
     pub threads: u32,
     /// Optional hard cumulative uncompressed output byte cap enforced before disk writes.
     #[serde(default)]

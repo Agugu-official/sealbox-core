@@ -434,7 +434,7 @@ impl SevenZipEngine {
                 }
                 if collisions.is_empty() {
                     if let Some(result) =
-                        arc.try_parallel_zip(&checked_entries, &c_out, options, cancel, on_progress)
+                        arc.try_parallel(&checked_entries, &c_out, options, cancel, on_progress)
                     {
                         return result;
                     }
@@ -509,7 +509,7 @@ impl RawArchiveHandle {
 
     // None means the caller may still run the ordinary extraction. Once a worker
     // starts writing, propagate its result without retrying the archive.
-    fn try_parallel_zip(
+    fn try_parallel(
         &mut self,
         entries: &[ArchiveEntry],
         out: &CStr,
@@ -519,18 +519,16 @@ impl RawArchiveHandle {
     ) -> Option<Result<()>> {
         use rayon::prelude::*;
 
-        let groups = zip_groups(entries, options)?;
-        let workers = groups.len();
-        let total = groups.iter().map(|(size, _)| size).sum();
+        let (mut workers, total) = parallel_workers(entries, options)?;
 
         // Finish opening and validating *all* independent readers before any write.
-        let mut peers = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
+        let mut peers = Vec::with_capacity(workers as usize - 1);
+        while peers.len() + 1 < workers as usize {
             if cancel.is_cancelled() {
                 return Some(Err(SealBoxError::Cancelled));
             }
             let mut ptr = ptr::null_mut();
-            if unsafe { ffi::sb_archive_open_zip_peer(self.0.as_ptr(), &mut ptr) }
+            if unsafe { ffi::sb_archive_open_read_peer(self.0.as_ptr(), &mut ptr, &mut workers) }
                 != ffi::SbStatus::Ok as i32
             {
                 return None;
@@ -542,6 +540,8 @@ impl RawArchiveHandle {
             peers.push(peer);
         }
 
+        let workers = workers as usize;
+        let groups = reader_groups(entries, workers)?;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -559,7 +559,7 @@ impl RawArchiveHandle {
                     }
                     let part = ExtractOptions {
                         selected_indices: indices,
-                        threads: 0,
+                        threads: 1, // no nested block parallelism
                         max_total_uncompressed_bytes: Some(size),
                         ..options.clone()
                     };
@@ -589,8 +589,8 @@ impl RawArchiveHandle {
 }
 
 // Only a whole, collision-free archive into an empty directory is order-independent.
-// Cap both simultaneous decoders and copies of the ZIP central directory.
-fn zip_groups(entries: &[ArchiveEntry], options: &ExtractOptions) -> Option<Vec<(u64, Vec<u32>)>> {
+// Cap both simultaneous decoders and copies of the archive metadata.
+fn parallel_workers(entries: &[ArchiveEntry], options: &ExtractOptions) -> Option<(u32, u64)> {
     if options.threads == 1
         || !options.selected_indices.is_empty()
         || options.filter_junk
@@ -642,6 +642,10 @@ fn zip_groups(entries: &[ArchiveEntry], options: &ExtractOptions) -> Option<Vec<
         Err(_) => return None,
     }
 
+    Some((workers as u32, total))
+}
+
+fn reader_groups(entries: &[ArchiveEntry], workers: usize) -> Option<Vec<(u64, Vec<u32>)>> {
     // Greedily balance large files. Each native pre-write limit is positive and
     // their sum never exceeds the original cap, even with dishonest headers.
     let mut groups = vec![(0u64, Vec::new()); workers];

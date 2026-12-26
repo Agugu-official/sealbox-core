@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <string_view>
 #include <unordered_set>
@@ -122,10 +123,82 @@ std::vector<size_t> build_candidate_formats(
     return candidates;
 }
 
+// 7-Zip reports power-of-two LZMA2 dictionaries as log2(bytes).
+// Use this only for scheduling. Unknown sizes and filter chains stay native.
+uint32_t lzma2_dictionary(std::wstring_view method) {
+    if (method.size() != 8 || method.substr(0, 6) != L"LZMA2:"
+        || method[6] < L'1' || method[6] > L'3' || method[7] < L'0' || method[7] > L'9') return 0;
+    const unsigned bits = (method[6] - L'0') * 10 + (method[7] - L'0');
+    return bits >= 12 && bits < 32 ? 1u << bits : 0;
+}
+
+// One 7z folder can contain many parallel LZMA2 blocks. Avoid the MT input
+// and output buffers only if no folder has a second dictionary reset. This is
+// a scheduling hint, never a substitute for the handler's decoding and CRC.
+bool lzma2_streams_are_serial(const SbArchive& archive) {
+    if (!archive.path_stream || archive.has_password || archive.has_encrypted_headers) return false;
+    auto* arc = archive.archive.get();
+    PropVariantGuard method, offset;
+    if (arc->GetArchiveProperty(kpid::kMethod, &method.prop) != S_OK
+        || method.prop.vt != VT_BSTR || !method.prop.bstrVal
+        || arc->GetArchiveProperty(kpid::kOffset, &offset.prop) != S_OK || prop_to_u64(offset.prop))
+        return false;
+    const uint32_t dict = lzma2_dictionary(method.prop.bstrVal);
+    if (!dict) return false;
+
+    const auto number = [arc](PROPID id) {
+        PropVariantGuard value;
+        return arc->GetArchiveProperty(id, &value.prop) == S_OK ? prop_to_u64(value.prop) : 0;
+    };
+    uint64_t folders = number(kpid::kNumBlocks);
+    const uint64_t size = number(kpid::kPhySize);
+    const uint64_t headers = number(kpid::kHeadersSize);
+    constexpr uint64_t start = 32; // plain 7z signature header
+    if (!folders || headers < start || size <= headers || size - headers > (256u << 20)) return false;
+
+    // Read at most 20 KiB of chunk headers on a separate cursor. Give up
+    // early on slow storage, unusual layouts, short reads or invalid controls.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    auto stream = archive.path_stream->reopen(archive.display_name);
+    if (!stream) return false;
+    const uint64_t end = start + (size - headers);
+    uint64_t pos = start, unpacked = 0;
+    for (unsigned i = 0; i < 4096 && pos < end; ++i) {
+        uint8_t h[5];
+        uint32_t got = 0;
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(end - pos, sizeof(h)));
+        if (std::chrono::steady_clock::now() >= deadline
+            || stream->Seek(static_cast<int64_t>(pos), STREAM_SEEK_SET, nullptr) != S_OK
+            || stream->Read(h, n, &got) != S_OK || got != n) return false;
+
+        const unsigned control = h[0];
+        if (!control) {
+            // A serial decoder allocates the dictionary even for very short input.
+            if (unpacked < dict) return false;
+            ++pos;
+            if (--folders == 0) return pos == end;
+            unpacked = 0;
+            continue;
+        }
+        const bool reset = control == 1 || control >= 0xE0;
+        if (reset != (unpacked == 0) || n < 5 || (control > 2 && control < 0x80)) return false;
+        // LZMA2 chunk lengths are big-endian, stored minus one. Compressed
+        // chunks carry a separate packed length and sometimes a property byte.
+        const unsigned length = (h[1] << 8) + h[2] + 1;
+        if (control <= 2) {
+            unpacked += length;
+            pos += 3 + length;
+        } else {
+            unpacked += ((control & 31) << 16) + length;
+            pos += 5 + (control >= 0xC0) + (h[3] << 8) + h[4] + 1;
+        }
+    }
+    return false;
+}
+
 // ZIP resets its properties on every SetProperties call. Reapply the code page
 // together with mt so the names checked before extraction are the names on disk.
 void set_read_properties(IInArchive* arc, uint32_t threads, uint32_t code_page) {
-    if (!threads && !code_page) return;
     ComPtr<ISetProperties> props;
     if (arc->QueryInterface(kIidISetProperties, reinterpret_cast<void**>(props.put())) != S_OK
         || !props) return;
@@ -143,6 +216,15 @@ void set_read_properties(IInArchive* arc, uint32_t threads, uint32_t code_page) 
         values[count++].ulVal = code_page;
     }
     (void)props->SetProperties(names, values, count);
+}
+
+void configure_decoder(SbArchive& archive, uint32_t threads, bool whole_archive) {
+    if (!threads) {
+        if (archive.format_name != "7z") return;
+        // An empty property list restores native defaults after an explicit mt.
+        if (whole_archive && lzma2_streams_are_serial(archive)) threads = 1;
+    }
+    set_read_properties(archive.archive.get(), threads, archive.zip_code_page);
 }
 
 int open_archive_from_stream(
@@ -192,7 +274,7 @@ int open_archive_from_stream(
             continue;
         }
 
-        set_read_properties(arc.get(), 0, code_page);
+        if (code_page) set_read_properties(arc.get(), 0, code_page);
 
         ComPtr<OpenCallback> open_cb(new OpenCallback(wide_pwd, has_pwd, archive_fs_path));
         const uint64_t max_check = 1ULL << 23; // 8 MiB SFX scan budget (matches upstream kMaxCheckStartPosition)
@@ -688,35 +770,61 @@ int sb_archive_open_fd(
 }
 
 int sb_archive_open_zip_peer(SbArchive* archive, SbArchive** out_peer) {
+    return sb_archive_open_read_peer(archive, out_peer, nullptr);
+}
+
+int sb_archive_open_read_peer(SbArchive* archive, SbArchive** out_peer, uint32_t* reader_limit) {
     return catch_ffi_exceptions([&]() -> int {
         if (!archive || !out_peer) return SB_INVALID_ARG;
         *out_peer = nullptr;
-        if (!archive->path_stream || archive->has_password || archive->has_encrypted_headers
-            || to_lower_ascii(archive->format_name) != "zip") return SB_UNSUPPORTED_FORMAT;
+        if (!archive->path_stream || archive->has_password || archive->has_encrypted_headers)
+            return SB_UNSUPPORTED_FORMAT;
 
-        auto* zip = archive->archive.get();
+        auto* arc = archive->archive.get();
+        const bool seven = archive->format_name == "7z";
+        if (seven) {
+            PropVariantGuard solid;
+            if (!reader_limit || *reader_limit < 2 || arc->GetArchiveProperty(kpid::kSolid, &solid.prop) != S_OK
+                || solid.prop.vt != VT_BOOL || prop_to_bool(solid.prop)) return SB_UNSUPPORTED_FORMAT;
+        } else if (to_lower_ascii(archive->format_name) != "zip") {
+            return SB_UNSUPPORTED_FORMAT;
+        }
+
         PropVariantGuard volume, warnings, physical;
         uint32_t count = 0;
-        if (zip->GetArchiveProperty(kpid::kIsVolume, &volume.prop) != S_OK
-            || prop_to_bool(volume.prop) || get_archive_error_flags(zip) != 0
-            || zip->GetArchiveProperty(kpid::kWarningFlags, &warnings.prop) != S_OK
+        if (arc->GetArchiveProperty(kpid::kIsVolume, &volume.prop) != S_OK
+            || prop_to_bool(volume.prop) || get_archive_error_flags(arc) != 0
+            || arc->GetArchiveProperty(kpid::kWarningFlags, &warnings.prop) != S_OK
             || prop_to_u64(warnings.prop) != 0
-            || zip->GetArchiveProperty(kpid::kPhySize, &physical.prop) != S_OK
-            || zip->GetNumberOfItems(&count) != S_OK) return SB_UNSUPPORTED_FORMAT;
+            || arc->GetArchiveProperty(kpid::kPhySize, &physical.prop) != S_OK
+            || arc->GetNumberOfItems(&count) != S_OK) return SB_UNSUPPORTED_FORMAT;
 
-        // A reader loads its own central directory. Avoid multiplying large names,
+        // A reader loads its own metadata. Avoid multiplying large names,
         // comments and extra fields even when there are only a few entries.
+        uint32_t limit = reader_limit ? *reader_limit : 0;
         uint64_t overhead = prop_to_u64(physical.prop);
         for (uint32_t i = 0; i < count; ++i) {
             PropVariantGuard method, packed;
-            if (zip->GetProperty(i, kpid::kPackSize, &packed.prop) != S_OK) return SB_UNSUPPORTED_FORMAT;
+            if (arc->GetProperty(i, kpid::kPackSize, &packed.prop) != S_OK) return SB_UNSUPPORTED_FORMAT;
             const uint64_t size = prop_to_u64(packed.prop);
             if (size > overhead) return SB_UNSUPPORTED_FORMAT;
             overhead -= size;
-            if (zip->GetProperty(i, kpid::kMethod, &method.prop) != S_OK
-                || method.prop.vt != VT_BSTR || !method.prop.bstrVal) return SB_UNSUPPORTED_FORMAT;
-            const std::wstring_view name(method.prop.bstrVal);
-            if (name != L"Store" && name != L"Deflate" && name != L"Deflate:Maximum"
+            if (arc->GetProperty(i, kpid::kMethod, &method.prop) != S_OK) return SB_UNSUPPORTED_FORMAT;
+            const std::wstring_view name(method.prop.vt == VT_BSTR && method.prop.bstrVal
+                ? method.prop.bstrVal : L"");
+            if (seven) {
+                PropVariantGuard anti, unpacked;
+                if (arc->GetProperty(i, kpid::kIsAnti, &anti.prop) != S_OK || prop_to_bool(anti.prop)
+                    || arc->GetProperty(i, kpid::kSize, &unpacked.prop) != S_OK) return SB_UNSUPPORTED_FORMAT;
+                const uint64_t bytes = prop_to_u64(unpacked.prop);
+                if (!size && !bytes && name.empty()) continue; // directories and empty files
+                // Short streams rarely benefit from block parallelism. Give each
+                // independent reader one thread and share a 32 MiB dictionary budget.
+                const uint32_t dict = lzma2_dictionary(name);
+                if (!dict || !size || bytes > 2ULL * dict) return SB_UNSUPPORTED_FORMAT;
+                limit = std::min(limit, (32u << 20) / dict);
+                if (limit < 2) return SB_UNSUPPORTED_FORMAT;
+            } else if (name != L"Store" && name != L"Deflate" && name != L"Deflate:Maximum"
                 && name != L"Deflate:Fast" && name != L"Deflate:Fastest") return SB_UNSUPPORTED_FORMAT;
         }
 
@@ -731,6 +839,7 @@ int sb_archive_open_zip_peer(SbArchive* archive, SbArchive** out_peer) {
         std::unique_ptr<SbArchive> peer(raw);
         if (peer->format_name != archive->format_name) return SB_UNSUPPORTED_FORMAT;
         peer->origin_security_tag = archive->origin_security_tag;
+        if (reader_limit) *reader_limit = limit;
         *out_peer = peer.release();
         return SB_OK;
     });
@@ -1032,7 +1141,7 @@ int sb_archive_test_archive(
             return SB_INVALID_ARG;
         }
 
-        if (threads) set_read_properties(archive->archive.get(), threads, archive->zip_code_page);
+        configure_decoder(*archive, threads, true);
 
         ComPtr<ExtractCallback> cb(new ExtractCallback(
             archive->archive.get(),
@@ -1225,7 +1334,7 @@ int sb_archive_extract_ex(
             }
         }
 
-        if (threads) set_read_properties(archive->archive.get(), threads, archive->zip_code_page);
+        configure_decoder(*archive, threads, selected_count == 0);
 
         std::filesystem::path out_dir = std::filesystem::u8path(output_dir_utf8);
         std::error_code ec;

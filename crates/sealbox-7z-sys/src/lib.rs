@@ -233,6 +233,11 @@ unsafe extern "C" {
         out_peer: *mut *mut SbArchive,
     ) -> c_int;
 
+    pub fn sb_archive_open_read_peer(
+        archive: *mut SbArchive,
+        out_peer: *mut *mut SbArchive,
+        reader_limit: *mut u32,
+    ) -> c_int;
     pub fn sb_archive_close(archive: *mut SbArchive);
 
     pub fn sb_archive_get_summary(
