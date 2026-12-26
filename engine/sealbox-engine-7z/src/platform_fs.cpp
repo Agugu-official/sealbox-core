@@ -382,11 +382,18 @@ std::filesystem::path to_win32_fs_path(const std::filesystem::path& p) {
 
 bool get_final_path_by_handle(HANDLE h, std::wstring& out) {
     out.clear();
-    DWORD needed = ::GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (needed == 0) return false;
-    std::wstring buf(needed, L'\0');
-    DWORD written = ::GetFinalPathNameByHandleW(h, buf.data(), needed, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (written == 0 || written >= needed) return false;
+    constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    wchar_t path[MAX_PATH];
+    const DWORD size = ::GetFinalPathNameByHandleW(h, path, MAX_PATH, flags);
+    if (size == 0) return false;
+    if (size < MAX_PATH) {
+        out.assign(path, size);
+        return true;
+    }
+    // An insufficient buffer returns the required length including the NUL.
+    std::wstring buf(size, L'\0');
+    const DWORD written = ::GetFinalPathNameByHandleW(h, buf.data(), size, flags);
+    if (written == 0 || written >= size) return false;
     buf.resize(written);
     out = std::move(buf);
     return true;

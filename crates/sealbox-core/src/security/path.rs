@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -160,115 +161,83 @@ pub struct PathCollision {
 /// Scans archive entries for exact duplicates, case-insensitive duplicates, and file-vs-directory
 /// conflicts (including ancestor clashes such as `doc.pdf` + `doc.pdf/a.cmd` in either order).
 pub fn detect_path_collisions(entries: &[ArchiveEntry]) -> Vec<PathCollision> {
+    // An explicit directory, a file and an implicit ancestor can all share a
+    // folded name. Keep the first of each so diagnostics stay in archive order.
+    #[derive(Default)]
+    struct Seen<'a> {
+        first: Option<&'a ArchiveEntry>,
+        file: Option<&'a ArchiveEntry>,
+        descendant: Option<&'a ArchiveEntry>,
+    }
     let mut collisions = Vec::new();
-    // Normalized exact path -> (first_index, first_raw_path, is_dir)
-    let mut exact_entries: HashMap<String, (u32, String, bool)> = HashMap::new();
-    // Case-folded normalized path -> (first_index, first_raw_path, is_dir)
-    let mut folded_entries: HashMap<String, (u32, String, bool)> = HashMap::new();
-    // Case-folded path of non-directory entries -> (first_index, first_raw_path)
-    let mut folded_files: HashMap<String, (u32, String)> = HashMap::new();
-    // Case-folded ancestor directory implied by child entries -> (first_index, first_raw_path)
-    let mut folded_implicit_dirs: HashMap<String, (u32, String)> = HashMap::new();
+    let mut exact: HashMap<Cow<'_, str>, &ArchiveEntry> = HashMap::with_capacity(entries.len());
+    let mut folded: HashMap<String, Seen<'_>> = HashMap::with_capacity(entries.len());
 
     for entry in entries {
-        let parts: Vec<&str> = entry
-            .path
-            .split(['/', '\\'])
-            .filter(|seg| !seg.is_empty() && *seg != ".")
-            .collect();
-        if parts.is_empty() {
+        let raw = entry.path.as_str();
+        let path = if raw.contains('\\') || raw.split('/').any(|s| s.is_empty() || s == ".") {
+            Cow::Owned(
+                raw.split(['/', '\\'])
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        } else {
+            Cow::Borrowed(raw)
+        };
+        if path.is_empty() {
             continue;
         }
 
-        let exact_path = parts.join("/");
-        let folded_parts: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
-        let folded_path = folded_parts.join("/");
-
-        // 1. Check whether any ancestor directory prefix was previously seen as a file/symlink,
-        //    and record each ancestor prefix as an implicit directory.
-        if folded_parts.len() > 1 {
-            let mut prefix = String::with_capacity(folded_path.len());
-            let mut reported_ancestor_conflict = false;
-            for part in &folded_parts[..folded_parts.len() - 1] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(part);
-
-                if !reported_ancestor_conflict {
-                    if let Some((first_index, first_path)) = folded_files.get(&prefix) {
-                        collisions.push(PathCollision {
-                            first_index: *first_index,
-                            second_index: entry.index,
-                            first_path: first_path.clone(),
-                            second_path: entry.path.clone(),
-                            kind: PathCollisionKind::FileDirConflict,
-                        });
-                        reported_ancestor_conflict = true;
-                    }
-                }
-
-                folded_implicit_dirs
-                    .entry(prefix.clone())
-                    .or_insert_with(|| (entry.index, entry.path.clone()));
-            }
-        }
-
-        // 2. Check the entry's own path against exact duplicates, case-insensitive duplicates,
-        //    same-path file/dir conflicts, and reverse ancestor conflicts (`a/b` before `a`).
-        if let Some((first_index, first_path, first_is_dir)) = exact_entries.get(&exact_path) {
-            let kind = if *first_is_dir != entry.is_dir {
-                PathCollisionKind::FileDirConflict
-            } else {
-                PathCollisionKind::ExactDuplicate
-            };
+        let mut report = |first: &ArchiveEntry, kind| {
             collisions.push(PathCollision {
-                first_index: *first_index,
+                first_index: first.index,
                 second_index: entry.index,
-                first_path: first_path.clone(),
+                first_path: first.path.clone(),
                 second_path: entry.path.clone(),
                 kind,
             });
-        } else if let Some((first_index, first_path, first_is_dir)) =
-            folded_entries.get(&folded_path)
+        };
+        let key = path.to_lowercase();
+        let mut ancestor = None;
+        for (end, _) in key.match_indices('/') {
+            let parent = folded.entry(key[..end].to_owned()).or_default();
+            ancestor = ancestor.or(parent.file);
+            parent.descendant.get_or_insert(entry);
+        }
+        if let Some(first) = ancestor {
+            report(first, PathCollisionKind::FileDirConflict);
+        }
+
+        let seen = folded.entry(key).or_default();
+        let duplicate = exact
+            .get(&path)
+            .map(|&first| (first, PathCollisionKind::ExactDuplicate))
+            .or_else(|| {
+                seen.first
+                    .map(|first| (first, PathCollisionKind::CaseInsensitiveDuplicate))
+            });
+        if let Some((first, kind)) = duplicate {
+            report(
+                first,
+                if first.is_dir != entry.is_dir {
+                    PathCollisionKind::FileDirConflict
+                } else {
+                    kind
+                },
+            );
+        } else if !entry.is_dir
+            && let Some(first) = seen.descendant
         {
-            let kind = if *first_is_dir != entry.is_dir {
-                PathCollisionKind::FileDirConflict
-            } else {
-                PathCollisionKind::CaseInsensitiveDuplicate
-            };
-            collisions.push(PathCollision {
-                first_index: *first_index,
-                second_index: entry.index,
-                first_path: first_path.clone(),
-                second_path: entry.path.clone(),
-                kind,
-            });
-        } else if !entry.is_dir {
-            if let Some((first_index, first_path)) = folded_implicit_dirs.get(&folded_path) {
-                collisions.push(PathCollision {
-                    first_index: *first_index,
-                    second_index: entry.index,
-                    first_path: first_path.clone(),
-                    second_path: entry.path.clone(),
-                    kind: PathCollisionKind::FileDirConflict,
-                });
-            }
+            report(first, PathCollisionKind::FileDirConflict);
         }
 
-        exact_entries
-            .entry(exact_path)
-            .or_insert_with(|| (entry.index, entry.path.clone(), entry.is_dir));
-        folded_entries
-            .entry(folded_path.clone())
-            .or_insert_with(|| (entry.index, entry.path.clone(), entry.is_dir));
+        exact.entry(path).or_insert(entry);
+        seen.first.get_or_insert(entry);
         if !entry.is_dir {
-            folded_files
-                .entry(folded_path)
-                .or_insert_with(|| (entry.index, entry.path.clone()));
+            seen.file.get_or_insert(entry);
         }
     }
-
     collisions
 }
 

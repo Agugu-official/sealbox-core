@@ -496,20 +496,12 @@ SafePathResult FileOutStream::create_safe_extracted(
     HANDLE h = INVALID_HANDLE_VALUE;
     bool created_new = false;
 
-    if (conflict_policy == SB_CONFLICT_SKIP) {
-        std::filesystem::path full_dest = cur / std::filesystem::u8path(parts.back());
-        std::wstring wpath = to_win32_long_path(full_dest);
-        const DWORD pre_attrs = ::GetFileAttributesW(wpath.c_str());
-        if (pre_attrs != INVALID_FILE_ATTRIBUTES) {
-            if ((pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                return SafePathResult::UnsafeSymlink;
-            }
-            if ((pre_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                return SafePathResult::IoError;
-            }
-            return SafePathResult::Skipped;
-        }
-
+    // Try an exclusive create first for all policies. Inspect an existing
+    // destination only on conflict, never following or truncating it here.
+    std::string stem, ext, renamed;
+    for (uint32_t attempt = 0; ; ++attempt) {
+        const auto& name = attempt == 0 ? parts.back() : renamed;
+        const auto wpath = to_win32_long_path(cur / std::filesystem::u8path(name));
         h = ::CreateFileW(
             wpath.c_str(),
             GENERIC_WRITE | FILE_READ_ATTRIBUTES,
@@ -521,122 +513,52 @@ SafePathResult FileOutStream::create_safe_extracted(
         );
         if (h != INVALID_HANDLE_VALUE) {
             created_new = true;
-        } else {
-            const DWORD err = ::GetLastError();
-            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED) {
-                const DWORD post_attrs = ::GetFileAttributesW(wpath.c_str());
-                if (post_attrs != INVALID_FILE_ATTRIBUTES) {
-                    if ((post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                        return SafePathResult::UnsafeSymlink;
-                    }
-                    if ((post_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                        return SafePathResult::IoError;
-                    }
-                    if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
-                        return SafePathResult::Skipped;
-                    }
-                }
-            }
+            break;
+        }
+
+        const DWORD err = ::GetLastError();
+        const DWORD attrs = ::GetFileAttributesW(wpath.c_str());
+        const bool exists = attrs != INVALID_FILE_ATTRIBUTES;
+        if (exists && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return SafePathResult::UnsafeSymlink;
+        }
+        const bool directory = exists && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (conflict_policy == SB_CONFLICT_SKIP) {
+            return exists && !directory ? SafePathResult::Skipped : SafePathResult::IoError;
+        }
+        if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS
+            && !(err == ERROR_ACCESS_DENIED && directory)) {
             return SafePathResult::IoError;
         }
-    } else if (conflict_policy == SB_CONFLICT_AUTO_RENAME) {
-        std::string stem;
-        std::string ext;
-        split_stem_and_ext(parts.back(), stem, ext);
-        for (uint32_t attempt = 0; attempt <= 9999u; ++attempt) {
-            std::string candidate = (attempt == 0)
-                ? parts.back()
-                : (stem + " (" + std::to_string(attempt) + ")" + ext);
-            if (attempt > 0 && !is_safe_path_component(candidate)) {
-                return SafePathResult::UnsafeSymlink;
-            }
-            std::filesystem::path cand_path = cur / std::filesystem::u8path(candidate);
-            std::wstring wpath = to_win32_long_path(cand_path);
-            h = ::CreateFileW(
-                wpath.c_str(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ,
-                nullptr,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                nullptr
-            );
-            if (h != INVALID_HANDLE_VALUE) {
-                created_new = true;
-                break;
-            }
-            const DWORD err = ::GetLastError();
-            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS || err == ERROR_ACCESS_DENIED) {
-                const DWORD attrs = ::GetFileAttributesW(wpath.c_str());
-                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                    return SafePathResult::UnsafeSymlink;
-                }
-                if (err == ERROR_ACCESS_DENIED
-                    && (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
-                    return SafePathResult::IoError;
-                }
-                continue;
-            }
-            return SafePathResult::IoError;
+
+        if (conflict_policy == SB_CONFLICT_AUTO_RENAME) {
+            if (attempt >= 9999u) return SafePathResult::IoError;
+            if (attempt == 0) split_stem_and_ext(parts.back(), stem, ext);
+            renamed = stem + " (" + std::to_string(attempt + 1) + ")" + ext;
+            if (!is_safe_path_component(renamed)) return SafePathResult::UnsafeSymlink;
+            continue;
         }
+        if (directory) return SafePathResult::IoError;
+
+        // Overwrite policies still validate the opened handle and its final
+        // path below before any existing bytes can be truncated.
+        h = ::CreateFileW(
+            wpath.c_str(),
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr
+        );
         if (h == INVALID_HANDLE_VALUE) {
-            return SafePathResult::IoError;
-        }
-    } else {
-        // SB_CONFLICT_OVERWRITE and SB_CONFLICT_OVERWRITE_OLDER
-        std::filesystem::path full_dest = cur / std::filesystem::u8path(parts.back());
-        std::wstring wpath = to_win32_long_path(full_dest);
-        const DWORD pre_attrs = ::GetFileAttributesW(wpath.c_str());
-        if (pre_attrs != INVALID_FILE_ATTRIBUTES) {
-            if ((pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            const DWORD post_attrs = ::GetFileAttributesW(wpath.c_str());
+            if (post_attrs != INVALID_FILE_ATTRIBUTES && (post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
                 return SafePathResult::UnsafeSymlink;
             }
-            if ((pre_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                return SafePathResult::IoError;
-            }
+            return SafePathResult::IoError;
         }
-
-        h = ::CreateFileW(
-            wpath.c_str(),
-            GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ,
-            nullptr,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr
-        );
-        if (h != INVALID_HANDLE_VALUE) {
-            created_new = true;
-        } else {
-            const DWORD err = ::GetLastError();
-            if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS) {
-                if (err == ERROR_ACCESS_DENIED) {
-                    const DWORD post_attrs = ::GetFileAttributesW(wpath.c_str());
-                    if (post_attrs != INVALID_FILE_ATTRIBUTES
-                        && (post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                        return SafePathResult::UnsafeSymlink;
-                    }
-                }
-                return SafePathResult::IoError;
-            }
-            // Open existing entry WITHOUT truncating and WITHOUT following reparse points.
-            h = ::CreateFileW(
-                wpath.c_str(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                nullptr
-            );
-            if (h == INVALID_HANDLE_VALUE) {
-                const DWORD post_attrs = ::GetFileAttributesW(wpath.c_str());
-                if (post_attrs != INVALID_FILE_ATTRIBUTES && (post_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                    return SafePathResult::UnsafeSymlink;
-                }
-                return SafePathResult::IoError;
-            }
-        }
+        break;
     }
 
     BY_HANDLE_FILE_INFORMATION info{};

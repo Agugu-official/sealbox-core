@@ -66,68 +66,78 @@ impl VirtualTree {
 
     /// Remap one path at a time so a codepage change doesn't clone the archive.
     pub fn from_entries_with_codepage(entries: &[ArchiveEntry], codepage: CodepageId) -> Self {
-        let mut dirs: BTreeMap<String, BTreeMap<String, TreeNode>> = BTreeMap::new();
-        dirs.entry(String::new()).or_default();
-
+        // Keep only the name and a borrow while resolving duplicates. An
+        // implicit directory has no entry until an explicit one replaces it.
+        let mut dirs: BTreeMap<String, BTreeMap<String, Option<&ArchiveEntry>>> = BTreeMap::new();
+        dirs.insert(String::new(), BTreeMap::new());
         for entry in entries {
             let path = match codepage {
                 CodepageId::Auto => Cow::Borrowed(entry.path.as_str()),
                 _ => Cow::Owned(remap_entry_path(&entry.path, codepage)),
             };
-            let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
-            let mut current_parent = String::new();
+            let path = path.trim_matches('/');
+            if path.is_empty() {
+                continue;
+            }
+            let normalized;
+            let path = if path.contains("//") {
+                normalized = path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                &normalized[..]
+            } else {
+                path
+            };
+            if entry.is_dir {
+                dirs.entry(path.to_owned()).or_default();
+            }
 
-            while let Some(part) = parts.next() {
-                let full_path = if current_parent.is_empty() {
-                    part.to_owned()
-                } else {
-                    format!("{current_parent}/{part}")
-                };
-
-                if parts.peek().is_none() {
-                    if entry.is_dir {
-                        dirs.entry(full_path.clone()).or_default();
+            // Stop at the first existing parent. Its ancestors are already linked.
+            let mut child = path;
+            let mut item = Some(entry);
+            loop {
+                let (parent, name) = child.rsplit_once('/').unwrap_or(("", child));
+                if let Some(siblings) = dirs.get_mut(parent) {
+                    if item.is_some() {
+                        siblings.insert(name.to_owned(), item);
+                    } else {
+                        siblings.entry(name.to_owned()).or_insert(None);
                     }
-                    dirs.entry(current_parent).or_default().insert(
-                        part.to_owned(),
-                        TreeNode {
-                            name: part.to_owned(),
-                            full_path,
-                            is_dir: entry.is_dir,
-                            entry_index: Some(entry.index),
-                            size: entry.size,
-                            packed_size: entry.packed_size,
-                            is_encrypted: entry.is_encrypted,
-                            modified_unix_secs: entry.modified_unix_secs,
-                            crc32: entry.crc32,
-                            is_symlink: entry.is_symlink,
-                        },
-                    );
                     break;
                 }
-                dirs.entry(current_parent)
-                    .or_default()
-                    .entry(part.to_owned())
-                    .or_insert_with(|| TreeNode {
-                        name: part.to_owned(),
-                        full_path: full_path.clone(),
-                        is_dir: true,
-                        entry_index: None,
-                        size: 0,
-                        packed_size: 0,
-                        is_encrypted: false,
-                        modified_unix_secs: None,
-                        crc32: None,
-                        is_symlink: false,
-                    });
-                current_parent = full_path;
+                dirs.insert(parent.to_owned(), BTreeMap::from([(name.to_owned(), item)]));
+                child = parent;
+                item = None;
             }
         }
 
         let converted = dirs
             .into_iter()
             .map(|(dir, children)| {
-                let mut list: Vec<TreeNode> = children.into_values().collect();
+                let mut list: Vec<_> = children
+                    .into_iter()
+                    .map(|(name, entry)| {
+                        let full_path = if dir.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{dir}/{name}")
+                        };
+                        TreeNode {
+                            name,
+                            full_path,
+                            is_dir: entry.is_none_or(|e| e.is_dir),
+                            entry_index: entry.map(|e| e.index),
+                            size: entry.map_or(0, |e| e.size),
+                            packed_size: entry.map_or(0, |e| e.packed_size),
+                            is_encrypted: entry.is_some_and(|e| e.is_encrypted),
+                            modified_unix_secs: entry.and_then(|e| e.modified_unix_secs),
+                            crc32: entry.and_then(|e| e.crc32),
+                            is_symlink: entry.is_some_and(|e| e.is_symlink),
+                        }
+                    })
+                    .collect();
                 // Stable sort keeps the BTreeMap's exact spelling order on ties.
                 list.sort_by_cached_key(|node| (!node.is_dir, node.name.to_lowercase()));
                 (dir, list)

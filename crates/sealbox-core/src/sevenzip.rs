@@ -92,6 +92,7 @@ pub struct SevenZipSession {
     _engine: Arc<RawEngineHandle>,
     source_label: String,
     format_name: String,
+    summary: ArchiveSummary,
 }
 
 impl std::fmt::Debug for SevenZipSession {
@@ -121,11 +122,9 @@ impl SevenZipSession {
         })
     }
 
-    /// Returns high-level archive metadata without reopening the archive.
+    /// The read-only session already collected this snapshot when it opened.
     pub fn summary(&self) -> Result<ArchiveSummary> {
-        let guard = self.lock_archive()?;
-        let (summary, _) = summary_from_raw(&guard)?;
-        Ok(summary)
+        Ok(self.summary.clone())
     }
 
     /// Lists all entries in the open archive without reopening it.
@@ -285,12 +284,13 @@ impl SevenZipEngine {
         password: Option<&str>,
     ) -> Result<SevenZipSession> {
         let arc = self.open_raw(source, password)?;
-        let (_, format_name) = summary_from_raw(&arc)?;
+        let (summary, format_name) = summary_from_raw(&arc)?;
         Ok(SevenZipSession {
             archive: Mutex::new(arc),
             _engine: Arc::clone(&self.inner),
             source_label: source.label().to_string(),
             format_name,
+            summary,
         })
     }
 
