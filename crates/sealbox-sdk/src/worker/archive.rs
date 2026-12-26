@@ -34,9 +34,7 @@ use sealbox_core::security::{
 };
 use sealbox_core::sevenzip::{SevenZipEngine, SevenZipSession};
 use sealbox_core::sfx::create_sfx_archive;
-use sealbox_core::smart_extract::{
-    SmartExtractMode, SmartExtractPolicy, move_dir_contents_with_policy, plan_smart_extract,
-};
+use sealbox_core::smart_extract::{SmartExtractPolicy, plan_smart_extract};
 use sealbox_core::vault::SqlitePasswordVault;
 use sealbox_core::{Result, SealBoxError};
 
@@ -872,69 +870,25 @@ pub(super) fn extract_impl(
         threads,
     };
 
-    let (effective_output_dir, smart_mode, extracted_bytes) = match smart_plan {
-        Some(plan) => match plan.mode {
-            mode @ (SmartExtractMode::ExtractFlat | SmartExtractMode::CreateArchiveSubdir(_)) => {
-                fs::create_dir_all(&plan.effective_output_dir)?;
-                let bytes = extract_with_guard(
-                    engine,
-                    &source,
-                    pwd_ref,
-                    &plan.effective_output_dir,
-                    &exec_params,
-                    cancel,
-                    bomb_tracker.as_ref(),
-                    on_progress,
-                )?;
-                (plan.effective_output_dir, Some(mode), bytes)
-            }
-            SmartExtractMode::ExtractAndStripTopDir { top_dir } => {
-                fs::create_dir_all(&plan.effective_output_dir)?;
-                let staging =
-                    SecureTempDir::new_in_with_prefix(&plan.effective_output_dir, "smart-strip")?;
-                let bytes = extract_with_guard(
-                    engine,
-                    &source,
-                    pwd_ref,
-                    staging.path(),
-                    &exec_params,
-                    cancel,
-                    bomb_tracker.as_ref(),
-                    on_progress,
-                )?;
-                let inner_dir = staging.path().join(&top_dir);
-                reject_if_symlink_or_reparse(&inner_dir)?;
-                let source_dir = match fs::symlink_metadata(&inner_dir) {
-                    Ok(meta) if meta.is_dir() => &inner_dir,
-                    _ => staging.path(),
-                };
-                move_dir_contents_with_policy(
-                    source_dir,
-                    &plan.effective_output_dir,
-                    conflict_policy,
-                )?;
-                staging.close()?;
-                (
-                    plan.effective_output_dir,
-                    Some(SmartExtractMode::ExtractAndStripTopDir { top_dir }),
-                    bytes,
-                )
-            }
-        },
-        None => {
-            fs::create_dir_all(&output_dir)?;
-            let bytes = extract_with_guard(
-                engine,
-                &source,
-                pwd_ref,
-                &output_dir,
-                &exec_params,
-                cancel,
-                bomb_tracker.as_ref(),
-                on_progress,
-            )?;
-            (output_dir, None, bytes)
-        }
+    let extract = |dest: &Path| {
+        extract_with_guard(
+            engine,
+            &source,
+            pwd_ref,
+            dest,
+            &exec_params,
+            cancel,
+            bomb_tracker.as_ref(),
+            on_progress,
+        )
+    };
+    let (effective_output_dir, smart_mode, extracted_bytes) = if let Some(plan) = smart_plan {
+        let bytes = plan.extract_with(conflict_policy, extract)?;
+        (plan.effective_output_dir, Some(plan.mode), bytes)
+    } else {
+        fs::create_dir_all(&output_dir)?;
+        let bytes = extract(&output_dir)?;
+        (output_dir, None, bytes)
     };
 
     Ok(ExtractResult {

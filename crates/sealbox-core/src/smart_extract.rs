@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{ArchiveEntry, ConflictPolicy};
 use crate::security::{
-    is_bidi_control, is_safe_path_component, is_symlink_or_reparse,
+    SecureTempDir, is_bidi_control, is_safe_path_component, is_symlink_or_reparse,
     is_trailing_unicode_whitespace, is_windows_reserved_device_name, sanitize_archive_path,
 };
 use crate::{Result, SealBoxError};
@@ -75,6 +75,25 @@ pub struct SmartExtractPlan {
 }
 
 impl SmartExtractPlan {
+    /// Write directly unless the redundant directory needs stripping. Only that directory's
+    /// children are promoted. Siblings ignored when counting roots are still user data.
+    pub fn extract_with<T>(
+        &self,
+        policy: ConflictPolicy,
+        write_entries: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let dest = &self.effective_output_dir;
+        fs::create_dir_all(dest)?;
+        let SmartExtractMode::ExtractAndStripTopDir { top_dir } = &self.mode else {
+            return write_entries(dest);
+        };
+        let staging = SecureTempDir::new_in_with_prefix(dest, "smart-strip")?;
+        let result = write_entries(staging.path())?;
+        merge_dir(staging.path(), dest, policy, Some(top_dir))?;
+        staging.close()?;
+        Ok(result)
+    }
+
     /// Maps a raw archive entry path to its safe destination path on disk according to this plan.
     ///
     /// - Rejects Zip-Slip / unsafe paths via [`sanitize_archive_path`].
@@ -495,6 +514,15 @@ pub fn move_dir_contents_with_policy(
     dst_dir: &Path,
     policy: ConflictPolicy,
 ) -> Result<()> {
+    merge_dir(src_dir, dst_dir, policy, None)
+}
+
+fn merge_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    policy: ConflictPolicy,
+    strip_root: Option<&str>,
+) -> Result<()> {
     let src = fs::symlink_metadata(src_dir)?;
     if is_symlink_or_reparse(&src) || !src.is_dir() {
         return Err(SealBoxError::UnsafePath(src_dir.display().to_string()));
@@ -516,7 +544,16 @@ pub fn move_dir_contents_with_policy(
             return Err(SealBoxError::UnsafePath(src.display().to_string()));
         }
 
-        let dst = dst_dir.join(entry.file_name());
+        let name = entry.file_name();
+        if src_meta.is_dir()
+            && strip_root
+                .is_some_and(|root| names_match_case_insensitive(&name.to_string_lossy(), root))
+        {
+            move_dir_contents_with_policy(&src, dst_dir, policy)?;
+            continue;
+        }
+
+        let dst = dst_dir.join(name);
         let dst_meta = match fs::symlink_metadata(&dst) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 fs::rename(&src, &dst)?;

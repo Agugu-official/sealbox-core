@@ -1293,6 +1293,9 @@ fn cli_e2e_smart_strip_single_dir_refuses_preexisting_junction_or_symlink() {
     fs::create_dir_all(src_root.join("sub")).unwrap();
     fs::write(src_root.join("sub/pwn.txt"), "ATTACKER_OVERWRITE").unwrap();
 
+    let metadata = ws.path().join("src/.DS_Store");
+    fs::write(&metadata, b"keep me").unwrap();
+
     // Archive stem `mybundle` matches sole top-level directory `mybundle/`, triggering
     // SmartExtractMode::ExtractAndStripTopDir when `--smart --strip-single-dir` is passed.
     let arc = ws.path().join("mybundle.zip");
@@ -1302,6 +1305,8 @@ fn cli_e2e_smart_strip_single_dir_refuses_preexisting_junction_or_symlink() {
             "compress",
             arc.to_str().unwrap(),
             src_root.to_str().unwrap(),
+            metadata.to_str().unwrap(),
+            "--exclude-junk=false",
             "--format",
             "zip",
         ],
@@ -1339,6 +1344,7 @@ fn cli_e2e_smart_strip_single_dir_refuses_preexisting_junction_or_symlink() {
         fs::read_to_string(clean_out.join("sub/pwn.txt")).unwrap(),
         "ATTACKER_OVERWRITE"
     );
+    assert_eq!(fs::read(clean_out.join(".DS_Store")).unwrap(), b"keep me");
 
     // Adversarial case: pre-existing junction (Windows) or symlink (Unix) inside output_dir
     // pointing to an external victim directory MUST be refused with UnsafePath.

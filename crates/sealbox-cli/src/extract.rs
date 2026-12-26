@@ -15,12 +15,10 @@ use sealbox_core::{
         HARD_MAX_RECURSIVE_DEPTH, RecursiveExtractOptions, RecursiveLayerStatus, extract_recursive,
     },
     security::{
-        SecureTempDir, ZipBombAssessment, ZipBombPolicy, ZipBombTracker, assess_archive_bomb_risk,
-        is_symlink_or_reparse, sanitize_for_terminal,
+        ZipBombAssessment, ZipBombPolicy, ZipBombTracker, assess_archive_bomb_risk,
+        sanitize_for_terminal,
     },
-    smart_extract::{
-        SmartExtractMode, SmartExtractPolicy, move_dir_contents_with_policy, plan_smart_extract,
-    },
+    smart_extract::{SmartExtractMode, SmartExtractPolicy, plan_smart_extract},
     vault::SqlitePasswordVault,
 };
 
@@ -314,100 +312,37 @@ pub(crate) fn cmd_extract(lib_override: Option<&Path>, args: ExtractArgs) -> Res
             None
         };
 
-        match smart_plan {
-            Some(ref plan) => match &plan.mode {
-                SmartExtractMode::ExtractFlat => {
-                    println!(
-                        "Smart Extract: flat -> {}",
-                        sanitize_for_terminal(&plan.effective_output_dir.display().to_string())
-                    );
-                    fs::create_dir_all(&plan.effective_output_dir)?;
-                    extract_with_guard(
-                        &engine,
-                        &src,
-                        &open_opts,
-                        &plan.effective_output_dir,
-                        args.threads,
-                        conflict_policy,
-                        args.filter_junk,
-                        &cancel,
-                        bomb_tracker.as_ref(),
-                    )?;
-                    plan.effective_output_dir.clone()
-                }
-                SmartExtractMode::CreateArchiveSubdir(subdir) => {
-                    println!(
-                        "Smart Extract: create subfolder '{}' -> {}",
-                        sanitize_for_terminal(subdir),
-                        sanitize_for_terminal(&plan.effective_output_dir.display().to_string())
-                    );
-                    fs::create_dir_all(&plan.effective_output_dir)?;
-                    extract_with_guard(
-                        &engine,
-                        &src,
-                        &open_opts,
-                        &plan.effective_output_dir,
-                        args.threads,
-                        conflict_policy,
-                        args.filter_junk,
-                        &cancel,
-                        bomb_tracker.as_ref(),
-                    )?;
-                    plan.effective_output_dir.clone()
-                }
-                SmartExtractMode::ExtractAndStripTopDir { top_dir } => {
-                    println!(
-                        "Smart Extract: strip redundant top dir '{}' -> {}",
-                        sanitize_for_terminal(top_dir),
-                        sanitize_for_terminal(&plan.effective_output_dir.display().to_string())
-                    );
-                    fs::create_dir_all(&plan.effective_output_dir)?;
-                    let staging = SecureTempDir::new_in_with_prefix(
-                        &plan.effective_output_dir,
-                        "smart-strip",
-                    )?;
-                    extract_with_guard(
-                        &engine,
-                        &src,
-                        &open_opts,
-                        staging.path(),
-                        args.threads,
-                        conflict_policy,
-                        args.filter_junk,
-                        &cancel,
-                        bomb_tracker.as_ref(),
-                    )?;
-                    let inner_dir = staging.path().join(top_dir);
-                    let source_dir = match fs::symlink_metadata(&inner_dir) {
-                        Ok(meta) if is_symlink_or_reparse(&meta) => {
-                            return Err(SealBoxError::UnsafePath(inner_dir.display().to_string()));
-                        }
-                        Ok(meta) if meta.is_dir() => &inner_dir,
-                        _ => staging.path(),
-                    };
-                    move_dir_contents_with_policy(
-                        source_dir,
-                        &plan.effective_output_dir,
-                        conflict_policy,
-                    )?;
-                    staging.close()?;
-                    plan.effective_output_dir.clone()
-                }
-            },
-            None => {
-                extract_with_guard(
-                    &engine,
-                    &src,
-                    &open_opts,
-                    &base_output,
-                    args.threads,
-                    conflict_policy,
-                    args.filter_junk,
-                    &cancel,
-                    bomb_tracker.as_ref(),
-                )?;
-                base_output
+        let extract = |dest: &Path| {
+            extract_with_guard(
+                &engine,
+                &src,
+                &open_opts,
+                dest,
+                args.threads,
+                conflict_policy,
+                args.filter_junk,
+                &cancel,
+                bomb_tracker.as_ref(),
+            )
+        };
+        if let Some(plan) = smart_plan {
+            let dest = sanitize_for_terminal(&plan.effective_output_dir.display().to_string());
+            match &plan.mode {
+                SmartExtractMode::ExtractFlat => println!("Smart Extract: flat -> {dest}"),
+                SmartExtractMode::CreateArchiveSubdir(subdir) => println!(
+                    "Smart Extract: create subfolder '{}' -> {dest}",
+                    sanitize_for_terminal(subdir)
+                ),
+                SmartExtractMode::ExtractAndStripTopDir { top_dir } => println!(
+                    "Smart Extract: strip redundant top dir '{}' -> {dest}",
+                    sanitize_for_terminal(top_dir)
+                ),
             }
+            plan.extract_with(conflict_policy, extract)?;
+            plan.effective_output_dir
+        } else {
+            extract(&base_output)?;
+            base_output
         }
     };
 
