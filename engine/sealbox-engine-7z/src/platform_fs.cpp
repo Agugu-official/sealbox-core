@@ -399,27 +399,24 @@ bool get_final_path_by_handle(HANDLE h, std::wstring& out) {
     return true;
 }
 
-bool resolve_canonical_dir_win(const std::filesystem::path& dir, std::wstring& out) {
+WinHandle open_canonical_dir_win(const std::filesystem::path& dir, std::wstring& out, bool pin) {
     out.clear();
-    const std::wstring wdir = to_win32_long_path(dir);
+    // A metadata-only handle does not prevent renames. Hold the extraction root
+    // with directory access and without delete sharing for relative creates.
     HANDLE h = ::CreateFileW(
-        wdir.c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        nullptr
+        to_win32_long_path(dir).c_str(),
+        FILE_READ_ATTRIBUTES | (pin ? FILE_LIST_DIRECTORY : 0),
+        FILE_SHARE_READ | FILE_SHARE_WRITE | (pin ? 0 : FILE_SHARE_DELETE),
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr
     );
-    if (h == INVALID_HANDLE_VALUE) return false;
+    WinHandle handle{h == INVALID_HANDLE_VALUE ? nullptr : h, ::CloseHandle};
     BY_HANDLE_FILE_INFORMATION info{};
-    bool ok = false;
-    if (::GetFileInformationByHandle(h, &info)
-        && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        ok = get_final_path_by_handle(h, out);
+    if (!handle || !::GetFileInformationByHandle(h, &info)
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        || !get_final_path_by_handle(h, out) || out.empty()) {
+        handle.reset();
     }
-    ::CloseHandle(h);
-    return ok;
+    return handle;
 }
 
 bool is_strictly_inside_dir_win(const std::wstring& final_child, const std::wstring& canonical_root) {

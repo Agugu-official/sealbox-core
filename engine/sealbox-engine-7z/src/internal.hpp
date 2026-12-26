@@ -107,7 +107,8 @@ constexpr uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
 std::wstring to_win32_long_path(const std::filesystem::path& p);
 std::filesystem::path to_win32_fs_path(const std::filesystem::path& p);
 bool get_final_path_by_handle(HANDLE h, std::wstring& out);
-bool resolve_canonical_dir_win(const std::filesystem::path& dir, std::wstring& out);
+using WinHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+WinHandle open_canonical_dir_win(const std::filesystem::path& dir, std::wstring& out, bool pin = false);
 bool is_strictly_inside_dir_win(const std::wstring& final_child, const std::wstring& canonical_root);
 std::string read_win32_motw_tag_by_handle(HANDLE h, const std::filesystem::path& fallback_path);
 bool write_win32_motw_tag(const std::wstring& final_file_path, const std::string& tag) noexcept;
@@ -217,6 +218,14 @@ struct FormatEntry {
     bool can_update = false;
 };
 
+struct ExtractRoot {
+    std::filesystem::path path;
+#ifdef _WIN32
+    std::wstring canonical;
+    WinHandle handle{nullptr, ::CloseHandle};
+#endif
+};
+
 struct ExtractWriteAccounting {
     std::atomic<uint64_t> bytes_written{0};
     uint64_t max_output_bytes = 0;
@@ -323,8 +332,7 @@ public:
         std::filesystem::path& out_temp_path
     );
     static SafePathResult create_safe_extracted(
-        const std::filesystem::path& output_dir,
-        const std::wstring& canonical_output_dir,
+        const ExtractRoot& root,
         const std::vector<std::string>& parts,
         bool is_dir,
         uint32_t conflict_policy,
@@ -532,8 +540,7 @@ public:
     ExtractCallback(
         IInArchive* archive,
         std::string display_name,
-        std::filesystem::path output_dir,
-        std::wstring canonical_output_dir,
+        ExtractRoot root,
         SecureWString password,
         bool has_password,
         bool test_only,
@@ -566,8 +573,7 @@ private:
     std::atomic<ULONG> ref_count_{1};
     IInArchive* archive_ = nullptr;
     std::string display_name_;
-    std::filesystem::path output_dir_;
-    std::wstring canonical_output_dir_;
+    ExtractRoot root_;
     SecureWString password_;
     bool has_password_ = false;
     bool test_only_ = false;

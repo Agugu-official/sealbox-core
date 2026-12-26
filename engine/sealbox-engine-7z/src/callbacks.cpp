@@ -158,8 +158,7 @@ STDMETHODIMP OpenCallback::GetStream(const wchar_t* name, IInStream** inStream) 
 ExtractCallback::ExtractCallback(
     IInArchive* archive,
     std::string display_name,
-    std::filesystem::path output_dir,
-    std::wstring canonical_output_dir,
+    ExtractRoot root,
     SecureWString password,
     bool has_password,
     bool test_only,
@@ -172,8 +171,7 @@ ExtractCallback::ExtractCallback(
 )
     : archive_(archive),
       display_name_(std::move(display_name)),
-      output_dir_(std::move(output_dir)),
-      canonical_output_dir_(std::move(canonical_output_dir)),
+      root_(std::move(root)),
       password_(std::move(password)),
       has_password_(has_password),
       test_only_(test_only),
@@ -410,7 +408,7 @@ STDMETHODIMP ExtractCallback::GetStream(uint32_t index, ISequentialOutStream** o
             return S_OK;
         }
 
-        // Flatten mode: skip directory entries and extract files directly to output_dir_ root.
+        // Flatten mode: skip directory entries and extract files directly to the output root.
         if (!preserve_paths_) {
             if (is_dir) {
                 return S_OK;
@@ -451,8 +449,7 @@ STDMETHODIMP ExtractCallback::GetStream(uint32_t index, ISequentialOutStream** o
         }
 
         const SafePathResult open_res = FileOutStream::create_safe_extracted(
-            output_dir_,
-            canonical_output_dir_,
+            root_,
             rel_parts,
             is_dir,
             conflict_policy_,

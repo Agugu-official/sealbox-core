@@ -422,6 +422,8 @@ impl SevenZipEngine {
                 None => entries,
             };
 
+            let exceeds_zero_cap =
+                zero_byte_cap && checked_entries.iter().any(|e| !e.is_dir && e.size > 0);
             if options.preserve_paths {
                 let collisions = crate::security::detect_path_collisions(&checked_entries);
                 for collision in &collisions {
@@ -434,14 +436,14 @@ impl SevenZipEngine {
                 }
                 if collisions.is_empty() {
                     if let Some(result) =
-                        arc.try_parallel(&checked_entries, &c_out, options, cancel, on_progress)
+                        arc.try_parallel(checked_entries, &c_out, options, cancel, on_progress)
                     {
                         return result;
                     }
                 }
             }
 
-            if zero_byte_cap && checked_entries.iter().any(|e| !e.is_dir && e.size > 0) {
+            if exceeds_zero_cap {
                 return Err(SealBoxError::LimitExceeded(
                     "extracted bytes exceeded max_total_uncompressed_bytes (0)".into(),
                 ));
@@ -511,7 +513,7 @@ impl RawArchiveHandle {
     // starts writing, propagate its result without retrying the archive.
     fn try_parallel(
         &mut self,
-        entries: &[ArchiveEntry],
+        entries: Vec<ArchiveEntry>,
         out: &CStr,
         options: &ExtractOptions,
         cancel: &CancelToken,
@@ -519,7 +521,7 @@ impl RawArchiveHandle {
     ) -> Option<Result<()>> {
         use rayon::prelude::*;
 
-        let (mut workers, total) = parallel_workers(entries, options)?;
+        let (mut workers, total) = parallel_workers(&entries, options)?;
 
         // Finish opening and validating *all* independent readers before any write.
         let mut peers = Vec::with_capacity(workers as usize - 1);
@@ -534,7 +536,12 @@ impl RawArchiveHandle {
                 return None;
             }
             let peer = RawArchiveHandle(NonNull::new(ptr)?);
-            if list_entries_from_raw(&peer).ok()? != entries {
+            // Check each header against the original without collecting another directory.
+            let mut expected = entries.iter();
+            let mut matches = true;
+            visit_entries_from_raw(&peer, |entry| matches &= expected.next() == Some(&entry))
+                .ok()?;
+            if !matches || expected.next().is_some() {
                 return None;
             }
             peers.push(peer);
@@ -589,12 +596,12 @@ impl RawArchiveHandle {
 }
 
 // Only a whole, collision-free archive into an empty directory is order-independent.
-// Cap both simultaneous decoders and copies of the archive metadata.
+// Reject very large indexes early. The adapter can further limit readers by metadata size.
 fn parallel_workers(entries: &[ArchiveEntry], options: &ExtractOptions) -> Option<(u32, u64)> {
     if options.threads == 1
         || !options.selected_indices.is_empty()
         || options.filter_junk
-        || !(2..=8192).contains(&entries.len())
+        || !(2..=131_072).contains(&entries.len())
     {
         return None;
     }
@@ -645,13 +652,13 @@ fn parallel_workers(entries: &[ArchiveEntry], options: &ExtractOptions) -> Optio
     Some((workers as u32, total))
 }
 
-fn reader_groups(entries: &[ArchiveEntry], workers: usize) -> Option<Vec<(u64, Vec<u32>)>> {
+fn reader_groups(mut entries: Vec<ArchiveEntry>, workers: usize) -> Option<Vec<(u64, Vec<u32>)>> {
     // Greedily balance large files. Each native pre-write limit is positive and
     // their sum never exceeds the original cap, even with dishonest headers.
     let mut groups = vec![(0u64, Vec::new()); workers];
-    let mut files: Vec<_> = entries.iter().collect();
-    files.sort_unstable_by_key(|e| std::cmp::Reverse(e.size));
-    for entry in files {
+    // Consume the directory before the native readers allocate their path indexes.
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.size));
+    for entry in entries {
         let (size, indices) = groups.iter_mut().min_by_key(|(size, _)| *size)?;
         *size += entry.size;
         indices.push(entry.index);
@@ -1192,25 +1199,34 @@ fn extract_entry_to_mem_from_raw(
 }
 
 fn list_entries_from_raw(arc: &RawArchiveHandle) -> Result<Vec<ArchiveEntry>> {
-    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    let mut entries = Vec::new();
+    visit_entries_from_raw(arc, |entry| entries.push(entry))?;
+    Ok(entries)
+}
 
-    unsafe extern "C" fn visit(user_data: *mut c_void, entry: *const ffi::SbEntryInfo) -> c_int {
+fn visit_entries_from_raw<F: FnMut(ArchiveEntry)>(
+    arc: &RawArchiveHandle,
+    mut emit: F,
+) -> Result<()> {
+    unsafe extern "C" fn visit<F: FnMut(ArchiveEntry)>(
+        user_data: *mut c_void,
+        entry: *const ffi::SbEntryInfo,
+    ) -> c_int {
         catch_unwind(AssertUnwindSafe(|| {
             if user_data.is_null() || entry.is_null() {
                 return 1;
             }
-            let out = unsafe { &mut *(user_data as *mut Vec<ArchiveEntry>) };
+            let emit = unsafe { &mut *user_data.cast::<F>() };
             let e = unsafe { &*entry };
             let path = if !e.path_utf8.is_null() && e.path_len > 0 {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(e.path_utf8 as *const u8, e.path_len)
-                };
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(e.path_utf8 as *const u8, e.path_len) };
                 String::from_utf8_lossy(bytes).into_owned()
             } else {
                 String::new()
             };
 
-            out.push(ArchiveEntry {
+            emit(ArchiveEntry {
                 index: e.index,
                 path,
                 is_dir: e.is_dir != 0,
@@ -1233,12 +1249,11 @@ fn list_entries_from_raw(arc: &RawArchiveHandle) -> Result<Vec<ArchiveEntry>> {
     let code = unsafe {
         ffi::sb_archive_list_entries(
             arc.0.as_ptr(),
-            Some(visit),
-            (&mut entries as *mut Vec<ArchiveEntry>).cast::<c_void>(),
+            Some(visit::<F>),
+            (&mut emit as *mut F).cast(),
         )
     };
-    map_status(code, "list_entries")?;
-    Ok(entries)
+    map_status(code, "list_entries")
 }
 
 struct ProgressCallbackCtx<'a> {

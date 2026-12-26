@@ -6,6 +6,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winternl.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -453,8 +454,7 @@ ComPtr<FileOutStream> FileOutStream::create_exclusive_sibling_temp(
 }
 
 SafePathResult FileOutStream::create_safe_extracted(
-    const std::filesystem::path& output_dir,
-    const std::wstring& canonical_output_dir,
+    const ExtractRoot& root,
     const std::vector<std::string>& parts,
     bool is_dir,
     uint32_t conflict_policy,
@@ -469,56 +469,61 @@ SafePathResult FileOutStream::create_safe_extracted(
     out_stream.reset();
     if (parts.empty()) return SafePathResult::UnsafeSymlink;
 
-    std::filesystem::path cur = output_dir;
-    const size_t dir_count = is_dir ? parts.size() : (parts.size() - 1);
-    for (size_t i = 0; i < dir_count; ++i) {
-        cur /= std::filesystem::u8path(parts[i]);
-        const std::wstring wcur = to_win32_long_path(cur);
-        DWORD attrs = ::GetFileAttributesW(wcur.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES) {
-            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                return SafePathResult::UnsafeSymlink;
-            }
-            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                return SafePathResult::IoError;
-            }
-        } else {
-            if (!::CreateDirectoryW(wcur.c_str(), nullptr)) {
-                const DWORD err = ::GetLastError();
-                if (err == ERROR_ALREADY_EXISTS) {
-                    attrs = ::GetFileAttributesW(wcur.c_str());
-                    if (attrs == INVALID_FILE_ATTRIBUTES) return SafePathResult::IoError;
-                    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return SafePathResult::UnsafeSymlink;
-                    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return SafePathResult::IoError;
-                } else {
-                    return SafePathResult::IoError;
-                }
-            }
+    if (root.canonical.empty()) return SafePathResult::UnsafeSymlink;
+
+    std::filesystem::path cur = root.path;
+    // Relative, exclusive creation checks every parent for redirects in the
+    // same operation. Missing directories and conflicts take the checked walk.
+    HANDLE h = INVALID_HANDLE_VALUE;
+#ifdef OBJ_DONT_REPARSE
+    if (!is_dir && parts.size() > 1 && root.handle) {
+        static const auto create = reinterpret_cast<decltype(&::NtCreateFile)>(
+            ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+        auto path = utf8_to_wide(join_rel_parts(parts));
+        if (create && !path.empty() && path.size() <= USHRT_MAX / sizeof(wchar_t)) {
+            std::replace(path.begin(), path.end(), L'/', L'\\');
+            const auto len = static_cast<USHORT>(path.size() * sizeof(wchar_t));
+            UNICODE_STRING name{len, len, path.data()};
+            OBJECT_ATTRIBUTES attrs{};
+            InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, root.handle.get(), nullptr);
+            IO_STATUS_BLOCK io{};
+            HANDLE file = INVALID_HANDLE_VALUE;
+            const auto status = create(&file, GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attrs, &io, nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+            // STATUS_REPARSE_POINT_ENCOUNTERED must never be retried by name.
+            if (static_cast<ULONG>(status) == 0xC000050Bu) return SafePathResult::UnsafeSymlink;
+            if (status == 0) h = file;
         }
     }
-
-    if (dir_count > 0) {
-        if (canonical_output_dir.empty()) {
-            return SafePathResult::UnsafeSymlink;
+#endif
+    bool created_new = h != INVALID_HANDLE_VALUE;
+    if (!created_new && (is_dir || parts.size() > 1)) {
+        const size_t count = is_dir ? parts.size() : parts.size() - 1;
+        for (size_t i = 0; i < count; ++i) {
+            cur /= std::filesystem::u8path(parts[i]);
+            const auto path = to_win32_long_path(cur);
+            DWORD attrs = ::GetFileAttributesW(path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                if (::CreateDirectoryW(path.c_str(), nullptr)) continue;
+                if (::GetLastError() != ERROR_ALREADY_EXISTS) return SafePathResult::IoError;
+                attrs = ::GetFileAttributesW(path.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES) return SafePathResult::IoError;
+            }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) return SafePathResult::UnsafeSymlink;
+            if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return SafePathResult::IoError;
         }
         std::wstring final_dir;
-        if (!resolve_canonical_dir_win(cur, final_dir)
-            || !is_strictly_inside_dir_win(final_dir, canonical_output_dir)) {
+        if (!open_canonical_dir_win(cur, final_dir) || !is_strictly_inside_dir_win(final_dir, root.canonical)) {
             return SafePathResult::UnsafeSymlink;
         }
+        if (is_dir) return SafePathResult::Ok;
     }
-
-    if (is_dir) {
-        return SafePathResult::Ok;
-    }
-
-    HANDLE h = INVALID_HANDLE_VALUE;
-    bool created_new = false;
 
     // Try an exclusive create first for all policies. Inspect an existing
     // destination only on conflict, never following or truncating it here.
     std::string stem, ext, renamed;
-    for (uint32_t attempt = 0; ; ++attempt) {
+    for (uint32_t attempt = 0; h == INVALID_HANDLE_VALUE; ++attempt) {
         const auto& name = attempt == 0 ? parts.back() : renamed;
         const auto wpath = to_win32_long_path(cur / std::filesystem::u8path(name));
         h = ::CreateFileW(
@@ -580,37 +585,30 @@ SafePathResult FileOutStream::create_safe_extracted(
         break;
     }
 
+    WinHandle owned{h, ::CloseHandle};
     BY_HANDLE_FILE_INFORMATION info{};
     if (!::GetFileInformationByHandle(h, &info)) {
-        ::CloseHandle(h);
         return SafePathResult::IoError;
     }
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        ::CloseHandle(h);
         return SafePathResult::UnsafeSymlink;
     }
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        ::CloseHandle(h);
         return SafePathResult::IoError;
     }
     if (::GetFileType(h) != FILE_TYPE_DISK) {
-        ::CloseHandle(h);
         return SafePathResult::UnsafeSymlink;
     }
 
     std::wstring final_file;
-    const bool got_final = get_final_path_by_handle(h, final_file);
-    if (canonical_output_dir.empty()
-        || !got_final
-        || !is_strictly_inside_dir_win(final_file, canonical_output_dir)) {
-        ::CloseHandle(h);
+    if (!get_final_path_by_handle(h, final_file)
+        || !is_strictly_inside_dir_win(final_file, root.canonical)) {
         return SafePathResult::UnsafeSymlink;
     }
 
     if (!created_new && conflict_policy == SB_CONFLICT_OVERWRITE_OLDER) {
         const int64_t existing_mtime = filetime_to_unix_secs(info.ftLastWriteTime);
         if (!entry_has_mtime || entry_mtime_unix_secs <= existing_mtime) {
-            ::CloseHandle(h);
             return SafePathResult::Skipped;
         }
     }
@@ -618,7 +616,6 @@ SafePathResult FileOutStream::create_safe_extracted(
     if (!created_new) {
         LARGE_INTEGER zero{};
         if (!::SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) || !::SetEndOfFile(h)) {
-            ::CloseHandle(h);
             return SafePathResult::IoError;
         }
     }
@@ -632,19 +629,11 @@ SafePathResult FileOutStream::create_safe_extracted(
         motw_written = write_win32_motw_tag(final_file, origin_security_tag);
     }
 
-    try {
-        out_stream = ComPtr<FileOutStream>(new FileOutStream(
-            h,
-            std::move(acct),
-            std::move(final_file),
-            origin_security_tag,
-            motw_written
-        ));
-        return SafePathResult::Ok;
-    } catch (...) {
-        ::CloseHandle(h);
-        throw;
-    }
+    out_stream = ComPtr<FileOutStream>(new FileOutStream(
+        h, std::move(acct), std::move(final_file), origin_security_tag, motw_written
+    ));
+    (void)owned.release();
+    return SafePathResult::Ok;
 }
 #else
 FileOutStream::FileOutStream(
@@ -825,8 +814,7 @@ ComPtr<FileOutStream> FileOutStream::create_exclusive_sibling_temp(
 }
 
 SafePathResult FileOutStream::create_safe_extracted(
-    const std::filesystem::path& output_dir,
-    const std::wstring& /*canonical_output_dir*/,
+    const ExtractRoot& root,
     const std::vector<std::string>& parts,
     bool is_dir,
     uint32_t conflict_policy,
@@ -841,7 +829,7 @@ SafePathResult FileOutStream::create_safe_extracted(
     out_stream.reset();
     if (parts.empty()) return SafePathResult::UnsafeSymlink;
 
-    ScopedFd cur_fd(::open(output_dir.u8string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ScopedFd cur_fd(::open(root.path.u8string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (cur_fd.get() < 0) {
         return SafePathResult::IoError;
     }

@@ -386,7 +386,6 @@ fn e2e_extract_blocks_preexisting_junction_and_escaping_tar_links() {
     let victim_dir = work.join("victim_outside");
     std::fs::create_dir_all(&victim_dir).unwrap();
     let victim_file = victim_dir.join("pwn.txt");
-    std::fs::write(&victim_file, b"ORIGINAL-PRECIOUS-DATA").unwrap();
 
     let extract_dir = work.join("extract_target");
     std::fs::create_dir_all(&extract_dir).unwrap();
@@ -408,28 +407,35 @@ fn e2e_extract_blocks_preexisting_junction_and_escaping_tar_links() {
     );
 
     let arc_src = ArchiveSource::Path(arc_path.to_string_lossy().into_owned());
-    let ext_res = engine.extract(
-        &arc_src,
-        None,
-        &ExtractOptions {
-            output_dir: extract_dir.to_string_lossy().into_owned(),
-            ..ExtractOptions::default()
-        },
-        &cancel,
-        &|_| {},
+    let check_blocked = || {
+        let result = engine.extract(
+            &arc_src,
+            None,
+            &ExtractOptions {
+                output_dir: extract_dir.to_string_lossy().into_owned(),
+                ..ExtractOptions::default()
+            },
+            &cancel,
+            &|_| {},
+        );
+        assert!(
+            matches!(result, Err(SealBoxError::UnsafePath(_))),
+            "{result:?}"
+        );
+        assert!(!extract_dir.join("after.txt").exists());
+    };
+
+    // Exclusive creation must not leave even an empty file outside the root.
+    check_blocked();
+    assert_eq!(
+        std::fs::symlink_metadata(&victim_file).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
     );
-    assert!(
-        matches!(ext_res, Err(SealBoxError::UnsafePath(_))),
-        "extracting through a pre-existing NTFS junction MUST fail with UnsafePath, got: {ext_res:?}"
-    );
+    std::fs::write(&victim_file, b"ORIGINAL-PRECIOUS-DATA").unwrap();
+    check_blocked();
     assert_eq!(
         std::fs::read(&victim_file).unwrap(),
-        b"ORIGINAL-PRECIOUS-DATA",
-        "victim file outside extract_dir MUST NOT be modified!"
-    );
-    assert!(
-        !extract_dir.join("after.txt").exists(),
-        "pre-existing NTFS junction MUST abort immediately via E_ABORT before writing after.txt!"
+        b"ORIGINAL-PRECIOUS-DATA"
     );
 
     // Clean up junction before removing work dir

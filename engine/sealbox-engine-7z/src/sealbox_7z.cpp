@@ -4,7 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -421,11 +421,9 @@ bool has_archive_file_dir_collision(
         return false;
     }
 
-    std::unordered_set<std::string> folded_files;
-    std::unordered_set<std::string> folded_dirs;
-    const size_t expected = selected_sorted ? selected_sorted->size() : static_cast<size_t>(total_items);
-    folded_files.reserve(expected);
-    folded_dirs.reserve(expected);
+    // Remember a single type per folded path, including implicit ancestors.
+    std::unordered_map<std::string, bool> is_directory;
+    is_directory.reserve(selected_sorted ? selected_sorted->size() : total_items);
 
     auto inspect_index = [&](uint32_t idx) -> bool {
         if (idx >= total_items) return false;
@@ -446,47 +444,23 @@ bool has_archive_file_dir_collision(
         }
 
         std::replace(raw_path.begin(), raw_path.end(), '\\', '/');
-        std::vector<std::string> folded_parts;
-        size_t start = 0;
-        while (start <= raw_path.size()) {
-            const size_t slash = raw_path.find('/', start);
-            std::string part = (slash == std::string::npos)
-                ? raw_path.substr(start)
-                : raw_path.substr(start, slash - start);
-            if (!part.empty() && part != ".") {
-                folded_parts.push_back(to_lower_ascii(std::move(part)));
-            }
-            if (slash == std::string::npos) break;
-            start = slash + 1;
-        }
-        if (folded_parts.empty()) return false;
-
-        // Check every strict ancestor prefix against previously seen files and mark as implicit dir.
+        raw_path = to_lower_ascii(std::move(raw_path));
         std::string prefix;
-        for (size_t k = 0; k + 1 < folded_parts.size(); ++k) {
-            if (!prefix.empty()) prefix.push_back('/');
-            prefix += folded_parts[k];
-            if (folded_files.find(prefix) != folded_files.end()) {
-                return true;
+        std::string_view rest(raw_path);
+        while (!rest.empty()) {
+            const auto end = rest.find('/');
+            const auto part = rest.substr(0, end);
+            if (!part.empty() && part != ".") {
+                if (!prefix.empty()) {
+                    if (!is_directory.try_emplace(prefix, true).first->second) return true;
+                    prefix.push_back('/');
+                }
+                prefix += part;
             }
-            folded_dirs.insert(prefix);
+            if (end == std::string_view::npos) break;
+            rest.remove_prefix(end + 1);
         }
-
-        if (!prefix.empty()) prefix.push_back('/');
-        prefix += folded_parts.back();
-
-        if (is_dir) {
-            if (folded_files.find(prefix) != folded_files.end()) {
-                return true;
-            }
-            folded_dirs.insert(std::move(prefix));
-        } else {
-            if (folded_dirs.find(prefix) != folded_dirs.end()) {
-                return true;
-            }
-            folded_files.insert(std::move(prefix));
-        }
-        return false;
+        return !prefix.empty() && is_directory.try_emplace(std::move(prefix), is_dir).first->second != is_dir;
     };
 
     if (selected_sorted) {
@@ -802,6 +776,14 @@ int sb_archive_open_read_peer(SbArchive* archive, SbArchive** out_peer, uint32_t
         // A reader loads its own metadata. Avoid multiplying large names,
         // comments and extra fields even when there are only a few entries.
         uint32_t limit = reader_limit ? *reader_limit : 0;
+        uint64_t max_overhead = 1u << 20;
+        // Only the bounded API can negotiate a single extra ZIP reader for
+        // large directories. Keep the 7z and legacy ZIP budgets unchanged.
+        if (reader_limit && count > 8192) {
+            if (seven) return SB_UNSUPPORTED_FORMAT;
+            limit = std::min(limit, 2u);
+            max_overhead = 16u << 20;
+        }
         uint64_t overhead = prop_to_u64(physical.prop);
         for (uint32_t i = 0; i < count; ++i) {
             PropVariantGuard method, packed;
@@ -828,7 +810,7 @@ int sb_archive_open_read_peer(SbArchive* archive, SbArchive** out_peer, uint32_t
                 && name != L"Deflate:Fast" && name != L"Deflate:Fastest") return SB_UNSUPPORTED_FORMAT;
         }
 
-        if (overhead == 0 || overhead > 1024 * 1024) return SB_UNSUPPORTED_FORMAT;
+        if (overhead == 0 || overhead > max_overhead) return SB_UNSUPPORTED_FORMAT;
         auto stream = archive->path_stream->reopen(archive->display_name);
         if (!stream) return SB_IO_ERROR;
         SbArchive* raw = nullptr;
@@ -1147,7 +1129,6 @@ int sb_archive_test_archive(
             archive->archive.get(),
             archive->display_name,
             {},
-            {},
             archive->password_wide,
             archive->has_password,
             /*test_only=*/true,
@@ -1264,7 +1245,6 @@ int sb_archive_test_password_mem(
             arc->archive.get(),
             arc->display_name,
             {},
-            {},
             arc->password_wide,
             arc->has_password,
             /*test_only=*/true,
@@ -1336,33 +1316,24 @@ int sb_archive_extract_ex(
 
         configure_decoder(*archive, threads, selected_count == 0);
 
-        std::filesystem::path out_dir = std::filesystem::u8path(output_dir_utf8);
+        ExtractRoot root;
+        root.path = std::filesystem::u8path(output_dir_utf8);
         std::error_code ec;
 #ifdef _WIN32
-        std::filesystem::create_directories(to_win32_fs_path(out_dir), ec);
+        std::filesystem::create_directories(to_win32_fs_path(root.path), ec);
+        if (ec) return SB_IO_ERROR;
+        root.handle = open_canonical_dir_win(root.path, root.canonical, true);
+        if (!root.handle && !open_canonical_dir_win(root.path, root.canonical)) return SB_IO_ERROR;
+        if (root.canonical.rfind(L"\\\\?\\UNC\\", 0) == 0) root.handle.reset();
 #else
-        std::filesystem::create_directories(out_dir, ec);
-#endif
-        if (ec) {
-            return SB_IO_ERROR;
-        }
-
-        std::wstring canonical_out_dir;
-#ifdef _WIN32
-        if (!resolve_canonical_dir_win(out_dir, canonical_out_dir) || canonical_out_dir.empty()) {
-            return SB_IO_ERROR;
-        }
-#else
-        if (!std::filesystem::is_directory(out_dir, ec) || ec) {
-            return SB_IO_ERROR;
-        }
+        std::filesystem::create_directories(root.path, ec);
+        if (ec || !std::filesystem::is_directory(root.path, ec)) return SB_IO_ERROR;
 #endif
 
         ComPtr<ExtractCallback> cb(new ExtractCallback(
             archive->archive.get(),
             archive->display_name,
-            out_dir,
-            std::move(canonical_out_dir),
+            std::move(root),
             archive->password_wide,
             archive->has_password,
             /*test_only=*/false,
