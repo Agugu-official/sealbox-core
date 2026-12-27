@@ -458,7 +458,7 @@ SafePathResult FileOutStream::create_safe_extracted(
     const std::vector<std::string>& parts,
     bool is_dir,
     uint32_t conflict_policy,
-    bool entry_has_mtime,
+    uint64_t declared_size,
     int64_t entry_mtime_unix_secs,
     bool /*entry_has_posix_mode*/,
     uint32_t /*entry_posix_mode*/,
@@ -471,7 +471,6 @@ SafePathResult FileOutStream::create_safe_extracted(
 
     if (root.canonical.empty()) return SafePathResult::UnsafeSymlink;
 
-    std::filesystem::path cur = root.path;
     // Relative, exclusive creation checks every parent for redirects in the
     // same operation. Missing directories and conflicts take the checked walk.
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -488,8 +487,15 @@ SafePathResult FileOutStream::create_safe_extracted(
             InitializeObjectAttributes(&attrs, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, root.handle.get(), nullptr);
             IO_STATUS_BLOCK io{};
             HANDLE file = INVALID_HANDLE_VALUE;
+            // Reserve disk space during exclusive creation, without changing EOF.
+            // Keep tiny files eligible for resident storage and bound untrusted hints.
+            LARGE_INTEGER allocation{};
+            if (declared_size >= 1024 && declared_size <= 64 * 1024) {
+                allocation.QuadPart = static_cast<LONGLONG>(declared_size);
+            }
             const auto status = create(&file, GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                &attrs, &io, nullptr, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
+                &attrs, &io, allocation.QuadPart ? &allocation : nullptr,
+                FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_CREATE,
                 FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
             // STATUS_REPARSE_POINT_ENCOUNTERED must never be retried by name.
             if (static_cast<ULONG>(status) == 0xC000050Bu) return SafePathResult::UnsafeSymlink;
@@ -498,6 +504,8 @@ SafePathResult FileOutStream::create_safe_extracted(
     }
 #endif
     bool created_new = h != INVALID_HANDLE_VALUE;
+    std::filesystem::path cur;
+    if (!created_new) cur = root.path;
     if (!created_new && (is_dir || parts.size() > 1)) {
         const size_t count = is_dir ? parts.size() : parts.size() - 1;
         for (size_t i = 0; i < count; ++i) {
@@ -608,7 +616,7 @@ SafePathResult FileOutStream::create_safe_extracted(
 
     if (!created_new && conflict_policy == SB_CONFLICT_OVERWRITE_OLDER) {
         const int64_t existing_mtime = filetime_to_unix_secs(info.ftLastWriteTime);
-        if (!entry_has_mtime || entry_mtime_unix_secs <= existing_mtime) {
+        if (entry_mtime_unix_secs <= 0 || entry_mtime_unix_secs <= existing_mtime) {
             return SafePathResult::Skipped;
         }
     }
@@ -818,7 +826,7 @@ SafePathResult FileOutStream::create_safe_extracted(
     const std::vector<std::string>& parts,
     bool is_dir,
     uint32_t conflict_policy,
-    bool entry_has_mtime,
+    uint64_t /*declared_size*/,
     int64_t entry_mtime_unix_secs,
     bool entry_has_posix_mode,
     uint32_t entry_posix_mode,
@@ -999,7 +1007,7 @@ SafePathResult FileOutStream::create_safe_extracted(
     }
     if (!created_new && conflict_policy == SB_CONFLICT_OVERWRITE_OLDER) {
         const int64_t existing_mtime = static_cast<int64_t>(st.st_mtime);
-        if (!entry_has_mtime || entry_mtime_unix_secs <= existing_mtime) {
+        if (entry_mtime_unix_secs <= 0 || entry_mtime_unix_secs <= existing_mtime) {
             ::close(fd);
             return SafePathResult::Skipped;
         }

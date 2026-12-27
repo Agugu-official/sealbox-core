@@ -418,33 +418,33 @@ STDMETHODIMP ExtractCallback::GetStream(uint32_t index, ISequentialOutStream** o
             rel_parts.push_back(std::move(leaf));
         }
 
-        bool entry_has_mtime = false;
         int64_t entry_mtime_unix_secs = 0;
         FILETIME entry_mtime_ft{};
+        uint64_t declared_size = 0;
         if (!is_dir) {
             PropVariantGuard mtime_p;
             if (archive_->GetProperty(index, kpid::kMTime, &mtime_p.prop) == S_OK
                 && mtime_p.prop.vt == VT_FILETIME) {
-                const int64_t unix_secs = filetime_to_unix_secs(mtime_p.prop.filetime);
-                if (unix_secs > 0) {
-                    entry_has_mtime = true;
-                    entry_mtime_unix_secs = unix_secs;
-                    entry_mtime_ft = mtime_p.prop.filetime;
+                entry_mtime_ft = mtime_p.prop.filetime;
+                entry_mtime_unix_secs = filetime_to_unix_secs(entry_mtime_ft);
+            }
+
+            const uint64_t cap = acct_->max_output_bytes;
+            bool need_size = cap != 0;
+#ifdef _WIN32
+            need_size = need_size || (root_.handle && rel_parts.size() > 1);
+#endif
+            if (need_size) {
+                PropVariantGuard size_prop;
+                if (archive_->GetProperty(index, kpid::kSize, &size_prop.prop) == S_OK) {
+                    declared_size = prop_to_u64(size_prop.prop);
                 }
             }
-        }
-
-        // Fast-fail if declared entry size already exceeds remaining hard output budget.
-        if (!is_dir && acct_->max_output_bytes > 0) {
-            PropVariantGuard size_prop;
-            if (archive_->GetProperty(index, kpid::kSize, &size_prop.prop) == S_OK) {
-                const uint64_t declared_size = prop_to_u64(size_prop.prop, 0);
-                const uint64_t cur_written = acct_->bytes_written.load(std::memory_order_acquire);
-                if (declared_size > acct_->max_output_bytes
-                    || cur_written > acct_->max_output_bytes - declared_size) {
-                    acct_->limit_exceeded.store(true, std::memory_order_release);
-                    return E_ABORT;
-                }
+            // Reject over-budget entries before creating the file or reserving any space.
+            if (cap && (declared_size > cap
+                || acct_->bytes_written.load(std::memory_order_acquire) > cap - declared_size)) {
+                acct_->limit_exceeded.store(true, std::memory_order_release);
+                return E_ABORT;
             }
         }
 
@@ -453,7 +453,7 @@ STDMETHODIMP ExtractCallback::GetStream(uint32_t index, ISequentialOutStream** o
             rel_parts,
             is_dir,
             conflict_policy_,
-            entry_has_mtime,
+            declared_size,
             entry_mtime_unix_secs,
             entry_has_posix_mode,
             entry_posix_mode,
@@ -475,7 +475,7 @@ STDMETHODIMP ExtractCallback::GetStream(uint32_t index, ISequentialOutStream** o
         if (is_dir) {
             return S_OK;
         }
-        current_entry_has_mtime_ = entry_has_mtime;
+        current_entry_has_mtime_ = entry_mtime_unix_secs > 0;
         current_entry_mtime_ft_ = entry_mtime_ft;
         current_out_->AddRef();
         *outStream = current_out_.get();

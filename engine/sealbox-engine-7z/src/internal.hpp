@@ -336,7 +336,7 @@ public:
         const std::vector<std::string>& parts,
         bool is_dir,
         uint32_t conflict_policy,
-        bool entry_has_mtime,
+        uint64_t declared_size,
         int64_t entry_mtime_unix_secs,
         bool entry_has_posix_mode,
         uint32_t entry_posix_mode,
